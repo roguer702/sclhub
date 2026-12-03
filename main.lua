@@ -288,6 +288,7 @@ local CHEST_CATALOG = {
     { label = "Golden Chest", canon = "gold" },
     { label = "Diamond Chest", canon = "diamond" },
     { label = "Void Chest", canon = "void" },
+    { label = "Phoenix Chest", canon = "phoenix" },
     { label = "Core Chest", canon = "core" },
     { label = "Mimic", canon = "mimic" },
 }
@@ -316,6 +317,8 @@ local CHEST_ALIAS = {
     diamondchest = "diamond",
     void = "void",
     voidchest = "void",
+    phoenix = "phoenix",
+    phoenixchest = "phoenix",
     core = "core",
     cores = "core",
     corechest = "core",
@@ -8896,8 +8899,9 @@ function S.hasScrapMinPickaxe()
     return S.hasScrapVoidPickaxe()
 end
 
--- Void first, then Diamond, then lower tiers.
+-- Phoenix first, then Void, Diamond, then lower tiers.
 local SCRAP_CHEST_TIER = {
+    Phoenix = 110,
     Void = 100,
     Diamond = 90,
     Gold = 80,
@@ -8911,6 +8915,7 @@ local SCRAP_CHEST_TIER = {
 }
 
 local SCRAP_CHEST_ORDER = {
+    "Phoenix",
     "Void",
     "Diamond",
     "Gold",
