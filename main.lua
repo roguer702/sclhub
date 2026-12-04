@@ -1,6 +1,6 @@
 --[[
-    KLZE Hub — Drill to Earth's Core (place 74507545904779)
-    v1.9 — TERRA farm/loot/esp/combat/drill on KLZE Obsidian UI.
+    Scarlett's Dev — Drill to Earth's Core (place 74507545904779)
+    v1.9 — TERRA farm/loot/esp/combat/drill on Scarlett's Dev Obsidian UI.
     Shop watch and the old depth overlay are not included.
 ]]
 
@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.31",
+    version = "1.1.34",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -58,10 +58,10 @@ if not LocalPlayer then
 end
 
 if game.PlaceId ~= KLZE.placeId and game.PlaceId ~= 101906032112547 then
-    warn("[KLZE DTEC] PlaceId mismatch:", game.PlaceId, "expected", KLZE.placeId)
+    warn("[Scarlett's Dev] PlaceId mismatch:", game.PlaceId, "expected", KLZE.placeId)
 end
 
-local HUB_NAME = "KLZE HUB"
+local HUB_NAME = "Scarlett's Dev"
 
 local function stripBom(source)
     if type(source) ~= "string" then
@@ -203,6 +203,9 @@ local Autofarm = {
     autoLoot = false,
     autoSell = true,
     sellGear = false, -- Trading Post menu: also sell gear/potions (off = loot only)
+    sellKeepNames = { "excalibur", "kings", "phoenix", "goblinking" }, -- never sold
+    sellKeepRarities = {}, -- lowercase rarity names never sold
+    sellKeepMutated = false, -- never sell items that carry a mutation
     sellThreshold = 10, -- sack fill trigger (TradeSell / drill / shredder)
     dropInDrill = false, -- exclusive dump dest vs sell / shredder (whole bag)
     dropInShredder = false, -- exclusive dump dest: whole bag → ScrapShredder
@@ -221,7 +224,7 @@ local Autofarm = {
     resumePocketDistance = nil,
     resumePocketPos = nil,
     sellFromPos = nil,
-    debugHud = true, -- on-screen farm log (also prints [KLZE FARM] to F9)
+    debugHud = true, -- on-screen farm log (also prints [Scarlett's Dev Farm] to F9)
     enterMines = false, -- optional Join Mines toggle
     mineDetectRange = 3000, -- only path to mines within this flat distance
     skipMinesUntil = {},
@@ -271,6 +274,27 @@ local GearEquip = {
     lastPassAt = 0,
     slotBest = {}, -- [slotKey] = { score = n, name = "...", at = tick }
     triedAt = {},
+    preferSet = "Best (auto)", -- "King Set", "Phoenix Set", ... boosts that set above plain tier
+}
+
+local GEAR_SETS = {
+    -- Sword + pickaxe + armor pieces of each set (substring match, normalized).
+    ["King Set"] = { keys = { "excalibur", "kingslayer", "kings", "king" }, exclude = { "goblin" } },
+    ["Phoenix Set"] = { keys = { "phoenix" }, exclude = {} },
+    ["Void Set"] = { keys = { "void" }, exclude = {} },
+    ["Diamond Set"] = { keys = { "diamond" }, exclude = {} },
+}
+local GEAR_SET_OPTIONS = { "Best (auto)", "King Set", "Phoenix Set", "Void Set", "Diamond Set" }
+
+local Stability = {
+    watchdog = false,
+    watchdogTimeout = 60,
+    watchdogGen = 0,
+    recoveries = 0,
+    autoRejoin = false,
+    rejoinBusy = false,
+    fpsSaver = false,
+    fpsSaved = nil,
 }
 
 local GEAR_EQUIP_OPTIONS = { "Pickaxe", "Sword", "Armor" }
@@ -414,6 +438,13 @@ local Combat = {
     dodgeSpeed = 62,
     dodgeStep = 11,
     busy = false,
+    -- Kill selection / weapon / safe mode / rare drop notifier
+    targetMobs = {}, -- lowercase name fragments; empty = every hostile mob
+    weaponName = "", -- name fragment of the weapon to use; "" = best damage tool
+    safeMode = false,
+    _safePrev = nil,
+    rareNotify = false,
+    rarePatterns = { "excalibur", "kings", "kingslayer", "phoenix" },
 }
 
 local SHOP_SCAN_RANGE_METERS = 100000
@@ -920,11 +951,11 @@ function S.buildKlzeHub()
     local function httpGetObsidian(path)
         local body = S.httpGetText(KLZE.obsidian .. path)
         if not body then
-            error("[KLZE] Obsidian download failed: " .. path)
+            error("[Scarlett's Dev] Obsidian download failed: " .. path)
         end
         local lib = S.runSourceSafe(body, path)
         if not lib then
-            error("[KLZE] Obsidian load failed: " .. path)
+            error("[Scarlett's Dev] Obsidian load failed: " .. path)
         end
         return lib
     end
@@ -1003,7 +1034,7 @@ function S.buildKlzeHub()
         ThemeManager:SetFolder("klze_hub")
         SaveManager:SetFolder("klze_hub/universe_" .. tostring(game.GameId))
         local Window = Library:CreateWindow({
-            Title = "KLZE Hub",
+            Title = "Scarlett's Dev",
             Footer = "v" .. version .. " · DTEC",
             Center = true,
             AutoShow = true,
@@ -1047,8 +1078,8 @@ function S.buildKlzeHub()
         sessionBox:AddButton("Rejoin", function()
             TeleportService:Teleport(game.PlaceId, LocalPlayer)
         end)
-        local klzeBox = tab:AddLeftGroupbox("KLZE Hub", "sparkles")
-        klzeBox:AddLabel(options.HubBlurb or "TERRA farm on KLZE UI. No shop HUD, no depth overlay.")
+        local klzeBox = tab:AddLeftGroupbox("Scarlett's Dev", "sparkles")
+        klzeBox:AddLabel(options.HubBlurb or "TERRA farm on Scarlett's Dev UI. No shop HUD, no depth overlay.")
         klzeBox:AddLabel("v" .. KLZE.version .. " · " .. KLZE.site)
         klzeBox:AddButton("Copy Discord", function()
             if S.copyToClipboard(options.DiscordInvite or KLZE.discord) then
@@ -1448,7 +1479,7 @@ do
         Version = KLZE.version,
         DiscordInvite = KLZE.discord,
         SiteUrl = KLZE.site,
-        HubBlurb = "TERRA logic on KLZE UI — farm, loot, chests, ESP, combat, drill.",
+        HubBlurb = "TERRA logic on Scarlett's Dev UI — farm, loot, chests, ESP, combat, drill.",
     })
     S._klzeHub = Hub
     S._klzeWindow = Window
@@ -1459,7 +1490,7 @@ do
     Rayfield = S.attachKlzeUiAdapter(Window, Library)
 end
 if not Rayfield then
-    return warn("[KLZE DTEC] Obsidian UI failed to load")
+    return warn("[Scarlett's Dev] Obsidian UI failed to load")
 end
 
 local LOG_FILE = "terra_hub_debug.txt"
@@ -7089,6 +7120,7 @@ function S.findBestPickaxe()
             return
         end
         local rank = S.tierFromKeys(S.normalizeGearToken(tool.Name), PICKAXE_TIER_KEYS)
+            + S.gearSetBonus(tool.Name)
         if rank > bestRank then
             bestRank = rank
             bestTool = tool
@@ -12239,7 +12271,7 @@ function S.debugNearbyOres(range)
 
     local msg = string.format("%d Ore_Node nearby\n%s", count, table.concat(lines, " | "))
     S.notify("Ore Debug", msg, 8)
-    print("[KLZE Ore Debug]", msg)
+    print("[Scarlett's Dev Ore Debug]", msg)
     return count, lines
 end
 
@@ -12474,7 +12506,7 @@ end
 
 -- Tier dominates damage so a weak listed sword cannot beat a stronger tier
 -- just because ToolDamage spiked, and an equipped rename cannot fall back to 0.
-function S.getWorldGearScore(item)
+function S.getWorldGearScoreBase(item)
     if not item then
         return -1
     end
@@ -12517,6 +12549,47 @@ function S.getWorldGearScore(item)
         return math.clamp(hp, 0, 50000)
     end
     return -1
+end
+
+-- Bonus (in rank units) when the label belongs to the preferred gear set.
+function S.gearSetBonus(label)
+    local set = GEAR_SETS[GearEquip.preferSet]
+    if not set then
+        return 0
+    end
+    local token = S.normalizeGearToken(label)
+    for _, bad in ipairs(set.exclude) do
+        if token:find(bad, 1, true) then
+            return 0
+        end
+    end
+    for _, key in ipairs(set.keys) do
+        if token:find(key, 1, true) then
+            return 1000
+        end
+    end
+    return 0
+end
+
+-- Plain tier score + preferred-set bonus, so "King Set" wins over higher
+-- damage/tier pieces and an equipped set piece is never swapped away.
+function S.getWorldGearScore(item)
+    local score = S.getWorldGearScoreBase(item)
+    if not item or score < 0 or GEAR_SETS[GearEquip.preferSet] == nil then
+        return score
+    end
+    local category = S.getGearItemCategory(item)
+    local label
+    if category == "Armor" then
+        label = S.armorLabel(item)
+    else
+        label = tostring(item.Name or "") .. tostring(item:GetAttribute("DisplayName") or "")
+    end
+    local bonus = S.gearSetBonus(label)
+    if bonus > 0 then
+        score += bonus * 100000
+    end
+    return score
 end
 
 function S.getEquippedArmorPiece(slotKey)
@@ -12763,6 +12836,67 @@ function S.equipWorldGearItem(item)
     return ok
 end
 
+-- Armor you already CARRY (Tool with an ArmorType attribute): hold it, then
+-- InteractionService:EquipHeldArmor(tool). The old pass only handled armor
+-- lying in the world, so owned Kings/Phoenix pieces were never worn.
+function S.runOwnedArmorPass(force)
+    if GearEquip.ownedBusy or not S.gearCategoryEnabled("Armor") then
+        return 0, 0
+    end
+    if not force and tick() - (GearEquip.ownedAt or 0) < 3 then
+        return 0, 0
+    end
+    local svc = Services.InteractionService
+    if not svc then
+        return 0, 0
+    end
+    GearEquip.ownedAt = tick()
+    GearEquip.ownedTried = GearEquip.ownedTried or setmetatable({}, { __mode = "k" })
+    GearEquip.ownedBusy = true
+
+    local worn, found = 0, 0
+    pcall(function()
+        local bestBySlot = {}
+        for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+            if container then
+                for _, child in ipairs(container:GetChildren()) do
+                    if child:IsA("Tool") and typeof(child:GetAttribute("ArmorType")) == "string" then
+                        found += 1
+                        local slot = S.getArmorSlotKey(child)
+                        local score = S.getWorldGearScore(child)
+                        local cur = bestBySlot[slot]
+                        if not cur or score > cur.score then
+                            bestBySlot[slot] = { tool = child, score = score }
+                        end
+                    end
+                end
+            end
+        end
+
+        for slot, entry in pairs(bestBySlot) do
+            if worn >= 2 then
+                break
+            end
+            local piece = S.getEquippedArmorPiece(slot)
+            local equippedScore = piece and S.getWorldGearScore(piece) or -1
+            local tried = GearEquip.ownedTried[entry.tool]
+            if entry.score > equippedScore and (force or not tried or tick() - tried > 20) then
+                GearEquip.ownedTried[entry.tool] = tick()
+                S.callEquipTool(entry.tool) -- hold the armor tool first
+                task.wait(0.25)
+                local ok = S.callService(svc, "EquipHeldArmor", entry.tool)
+                task.wait(0.2)
+                if ok then
+                    worn += 1
+                    GearEquip.slotBest[slot] = { score = entry.score, name = entry.tool.Name, at = tick() }
+                end
+            end
+        end
+    end)
+    GearEquip.ownedBusy = false
+    return worn, found
+end
+
 function S.runAutoEquipBestPass()
     if not GearEquip.enabled or GearEquip.busy then
         return 0
@@ -12823,6 +12957,10 @@ function S.runAutoEquipBestPass()
                 end
             end
         end
+    end)
+
+    pcall(function()
+        equippedCount += (S.runOwnedArmorPass(false))
     end)
 
     GearEquip.busy = false
@@ -15096,7 +15234,7 @@ function S.ensureFarmDebugHud()
         lab.RichText = false
         lab.Position = UDim2.fromOffset(10, 70)
         lab.Size = UDim2.fromOffset(420, 168)
-        lab.Text = "KLZE FARM"
+        lab.Text = "SCARLETT'S DEV FARM"
         lab.Parent = gui
         local pad = Instance.new("UIPadding")
         pad.PaddingLeft = UDim.new(0, 8)
@@ -15133,7 +15271,7 @@ function S.refreshFarmDebugHud()
         local origin = Autofarm.origin
         local originTxt = origin and string.format("%.0f,%.0f", origin.X, origin.Z) or "nil"
         label.Text = string.format(
-            "KLZE FARM DEBUG  v%s\n%s  d=%.0f  spd=%d  y=%.1f\nhold: %s\nbusy=%s move=%s mine=%s cycle=%s\n%s\norigin %s  dir %s\nerr: %s",
+            "SCARLETT'S DEV FARM DEBUG  v%s\n%s  d=%.0f  spd=%d  y=%.1f\nhold: %s\nbusy=%s move=%s mine=%s cycle=%s\n%s\norigin %s  dir %s\nerr: %s",
             KLZE.version,
             Autofarm.enabled and "ON" or "OFF",
             Autofarm.distance or 0,
@@ -15171,7 +15309,7 @@ function S.farmLog(action, detail)
         end
         if Autofarm._dbgKey ~= stamp or not noisy then
             Autofarm._dbgKey = stamp
-            print("[KLZE FARM]", line)
+            print("[Scarlett's Dev Farm]", line)
             if typeof(S.hubLog) == "function" then
                 pcall(S.hubLog, "FARM " .. line)
             end
@@ -15180,14 +15318,14 @@ function S.farmLog(action, detail)
     end)
     if not ok then
         Autofarm._dbgErr = tostring(err)
-        pcall(print, "[KLZE FARM]", action, detail)
+        pcall(print, "[Scarlett's Dev Farm]", action, detail)
     end
 end
 
 function S.farmErr(action, err)
     pcall(function()
         Autofarm._dbgErr = tostring(err)
-        warn("[KLZE FARM]", action, err)
+        warn("[Scarlett's Dev Farm]", action, err)
         S.farmLog(action, err)
     end)
 end
@@ -16174,6 +16312,49 @@ function S.findTradingPostPrompt(fromPos, forceScan)
     return pick()
 end
 
+local function itemHaystack(item)
+    return string.lower(
+        tostring(item.Key or "") .. " " .. tostring(item.Id or "") .. " "
+        .. tostring(item.Name or "") .. " " .. tostring(item.DisplayName or "")
+    )
+end
+
+local function itemHasMutation(item)
+    local m = item.Mutations or item.Mutation
+    if type(m) == "table" then
+        return next(m) ~= nil
+    end
+    if type(m) == "string" then
+        return m ~= ""
+    end
+    return m == true
+end
+
+-- True when the keep list protects this item from being sold.
+function S.isSellKept(item)
+    if type(item) ~= "table" then
+        return false
+    end
+    local hay = itemHaystack(item)
+    for _, frag in ipairs(Autofarm.sellKeepNames or {}) do
+        if frag ~= "" and hay:find(frag, 1, true) then
+            return true
+        end
+    end
+    local rarity = string.lower(tostring(item.Rarity or ""))
+    if rarity ~= "" then
+        for _, r in ipairs(Autofarm.sellKeepRarities or {}) do
+            if r == rarity then
+                return true
+            end
+        end
+    end
+    if Autofarm.sellKeepMutated and itemHasMutation(item) then
+        return true
+    end
+    return false
+end
+
 function S.buildTradingPostSellList(quote)
     local items, count = {}, 0
     if type(quote) ~= "table" or type(quote.Items) ~= "table" then
@@ -16182,6 +16363,7 @@ function S.buildTradingPostSellList(quote)
     for _, item in ipairs(quote.Items) do
         local qty = tonumber(item.Count) or 0
         if item.Sellable and qty > 0 and item.Id ~= nil
+            and not S.isSellKept(item)
             and (Autofarm.sellGear == true or not S.isGearLikeSellItem(item)) then
             items[#items + 1] = { Id = item.Id, Count = qty }
             count += qty
@@ -17825,7 +18007,7 @@ function S.reapSweepRenderedSacks()
         end
     end)
     if not ok then
-        warn("[KLZE] reap sweep:", err)
+        warn("[Scarlett's Dev] reap sweep:", err)
     end
     S.reapRestoreSpot(back, farming, dist)
     Reap.busy = false
@@ -18196,7 +18378,7 @@ function S.findBestSwordTool()
     for _, box in ipairs(boxes) do
         for _, child in ipairs(box:GetChildren()) do
             if child:IsA("Tool") and S.isSwordTool(child) then
-                local score = S.getToolDamageScore(child)
+                local score = S.getToolDamageScore(child) + S.gearSetBonus(child.Name) * 100000
                 if score > bestScore then
                     bestScore = score
                     best = child
@@ -18235,7 +18417,7 @@ function S.combatAttack()
     end
 
     local range = math.max(10, tonumber(Combat.auraRange) or 50)
-    local targets = S.findHostileMobsInRange(range)
+    local targets = S.filterTargetMobs(S.findHostileMobsInRange(range))
     if #targets == 0 then
         return 0
     end
@@ -18265,7 +18447,9 @@ function S.combatAttack()
         return hits
     end
 
-    if Combat.autoEquipBestDamage then
+    if Combat.weaponName ~= "" then
+        S.ensureSelectedWeapon()
+    elseif Combat.autoEquipBestDamage then
         S.ensureBestDamageTool()
     end
     local tool = S.getEquippedTool()
@@ -18363,6 +18547,429 @@ function S.requestSelfRevive()
     end
 
     return ok
+end
+
+-- ========== STABILITY: WATCHDOG / AUTO REJOIN / FPS SAVER ==========
+-- Watchdog: if Autofarm is ON but nothing changes (position, bag fill) for
+-- `watchdogTimeout` seconds, release the character and restart the farm.
+function S.watchdogRecover()
+    Stability.recoveries += 1
+    S.notify("Watchdog", "Autofarm stuck, recovering (#" .. Stability.recoveries .. ")", 5)
+    pcall(S.releaseStuckFarmHold)
+    pcall(S.forceReleaseFarmCharacter)
+    pcall(S.setAutofarm, false, { skipReturn = true })
+    task.wait(1.5)
+    if Stability.watchdog and not Autofarm.enabled then
+        S.setAutofarm(true)
+    end
+end
+
+function S.setWatchdog(enabled)
+    Stability.watchdog = enabled == true
+    Stability.watchdogGen += 1
+    if not Stability.watchdog then
+        return
+    end
+    local myGen = Stability.watchdogGen
+    task.spawn(function()
+        local lastPos, lastBag, lastProgress = nil, nil, os.clock()
+        while Stability.watchdog and Stability.watchdogGen == myGen do
+            task.wait(2)
+            local idle = (not Autofarm.enabled) or Autofarm._farmShuttingDown
+                or Autofarm._scrapProcessing or Autofarm._scrapFlushing
+            local root = S.getRoot()
+            if idle or not root then
+                lastProgress = os.clock()
+                lastPos = nil
+            else
+                local okBag, bag = pcall(S.getBagFillCount)
+                bag = okBag and bag or lastBag
+                if lastPos == nil or (root.Position - lastPos).Magnitude > 4 or bag ~= lastBag then
+                    lastPos = root.Position
+                    lastBag = bag
+                    lastProgress = os.clock()
+                elseif os.clock() - lastProgress > (Stability.watchdogTimeout or 60) then
+                    lastProgress = os.clock()
+                    lastPos = nil
+                    S.safe("watchdogRecover", S.watchdogRecover)
+                end
+            end
+        end
+    end)
+end
+
+-- Auto Rejoin: Roblox error prompt (kick / disconnect / shutdown) -> Teleport
+-- back to this place after a short delay.
+function S.setAutoRejoin(enabled)
+    Stability.autoRejoin = enabled == true
+    S.disconnectAll("autoRejoinGui")
+    S.disconnectAll("autoRejoinPrompt")
+    if not Stability.autoRejoin then
+        return
+    end
+
+    local function rejoin(reason)
+        if Stability.rejoinBusy or not Stability.autoRejoin then
+            return
+        end
+        Stability.rejoinBusy = true
+        S.notify("Auto Rejoin", "Disconnected, rejoining in 3s", 4)
+        warn("[Scarlett's Dev] auto rejoin: " .. tostring(reason))
+        task.wait(3)
+        S.safe("autoRejoin", function()
+            TeleportService:Teleport(game.PlaceId, LocalPlayer)
+        end)
+        task.delay(20, function()
+            Stability.rejoinBusy = false
+        end)
+    end
+
+    S.safe("autoRejoinGui", function()
+        local guiService = game:GetService("GuiService")
+        State.connections.autoRejoinGui = guiService.ErrorMessageChanged:Connect(function(message)
+            if typeof(message) == "string" and message ~= "" then
+                task.spawn(rejoin, message)
+            end
+        end)
+    end)
+    S.safe("autoRejoinPrompt", function()
+        local overlay = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+        overlay = overlay and overlay:FindFirstChild("promptOverlay")
+        if overlay then
+            State.connections.autoRejoinPrompt = overlay.ChildAdded:Connect(function(child)
+                if child.Name == "ErrorPrompt" then
+                    task.spawn(rejoin, "ErrorPrompt")
+                end
+            end)
+        end
+    end)
+end
+
+-- FPS saver: kills post effects, shadows, particles and slows ESP refresh.
+local FPS_PARTICLE_CLASSES = { "ParticleEmitter", "Trail", "Smoke", "Fire", "Sparkles", "Beam" }
+local FPS_POST_CLASSES = { "BloomEffect", "BlurEffect", "SunRaysEffect", "DepthOfFieldEffect" }
+
+local function fpsDisable(inst, saved)
+    for _, cls in ipairs(FPS_PARTICLE_CLASSES) do
+        if inst:IsA(cls) then
+            if saved.particles[inst] == nil then
+                saved.particles[inst] = inst.Enabled
+            end
+            inst.Enabled = false
+            return
+        end
+    end
+end
+
+function S.setFpsSaver(enabled)
+    enabled = enabled == true
+    if enabled == Stability.fpsSaver then
+        return
+    end
+    Stability.fpsSaver = enabled
+    S.disconnectAll("fpsSaverDesc")
+
+    if enabled then
+        local saved = { particles = {}, post = {}, shadows = Lighting.GlobalShadows }
+        Stability.fpsSaved = saved
+        pcall(function()
+            Lighting.GlobalShadows = false
+        end)
+        for _, child in ipairs(Lighting:GetChildren()) do
+            for _, cls in ipairs(FPS_POST_CLASSES) do
+                if child:IsA(cls) then
+                    saved.post[child] = child.Enabled
+                    child.Enabled = false
+                end
+            end
+        end
+        pcall(function()
+            saved.quality = settings().Rendering.QualityLevel
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+        end)
+        task.spawn(function()
+            local n = 0
+            for _, inst in ipairs(Workspace:GetDescendants()) do
+                if not Stability.fpsSaver then
+                    return
+                end
+                pcall(fpsDisable, inst, saved)
+                n += 1
+                if n % 400 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+        State.connections.fpsSaverDesc = Workspace.DescendantAdded:Connect(function(inst)
+            pcall(fpsDisable, inst, saved)
+        end)
+    else
+        local saved = Stability.fpsSaved
+        Stability.fpsSaved = nil
+        if not saved then
+            return
+        end
+        pcall(function()
+            Lighting.GlobalShadows = saved.shadows
+        end)
+        for inst, was in pairs(saved.post) do
+            pcall(function()
+                inst.Enabled = was
+            end)
+        end
+        for inst, was in pairs(saved.particles) do
+            pcall(function()
+                inst.Enabled = was
+            end)
+        end
+        if saved.quality then
+            pcall(function()
+                settings().Rendering.QualityLevel = saved.quality
+            end)
+        end
+    end
+end
+
+-- ========== PROFESSIONAL HELPERS / COMBAT SELECTION / SAFE MODE / RARE DROPS ==========
+-- Run a feature callback without ever breaking the rest of the hub; the same
+-- error is only reported once every 30s so a bad frame loop cannot spam.
+function S.safe(label, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        S._errAt = S._errAt or {}
+        local now = os.clock()
+        if now - (S._errAt[label] or 0) > 30 then
+            S._errAt[label] = now
+            warn("[Scarlett's Dev] " .. tostring(label) .. ": " .. tostring(err))
+        end
+    end
+    return ok
+end
+
+function S.parseCsvList(text)
+    local out = {}
+    for token in string.gmatch(tostring(text or ""), "[^,;\n]+") do
+        local t = string.lower((token:gsub("^%s+", ""):gsub("%s+$", "")))
+        if t ~= "" then
+            out[#out + 1] = t
+        end
+    end
+    return out
+end
+
+function S.getMobTypeName(mob)
+    if not mob then
+        return ""
+    end
+    local real = mob:GetAttribute("RealName")
+    if typeof(real) == "string" and real ~= "" then
+        return real
+    end
+    return mob.Name
+end
+
+function S.mobMatchesTargetFilter(mob)
+    local list = Combat.targetMobs
+    if type(list) ~= "table" or #list == 0 then
+        return true
+    end
+    local hay = string.lower(S.getMobTypeName(mob) .. " " .. tostring(mob.Name))
+    for _, frag in ipairs(list) do
+        if hay:find(frag, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function S.filterTargetMobs(mobs)
+    if type(Combat.targetMobs) ~= "table" or #Combat.targetMobs == 0 then
+        return mobs
+    end
+    local out = {}
+    for _, mob in ipairs(mobs) do
+        if S.mobMatchesTargetFilter(mob) then
+            out[#out + 1] = mob
+        end
+    end
+    return out
+end
+
+-- Equipped / backpack combat tool whose name contains the fragment.
+function S.findToolByFragment(fragment)
+    fragment = string.lower(tostring(fragment or ""))
+    if fragment == "" then
+        return nil
+    end
+    local containers = { LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }
+    local partial
+    for _, container in ipairs(containers) do
+        if container then
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("Tool") and S.isCombatTool(child) then
+                    local name = string.lower(child.Name)
+                    if name == fragment then
+                        return child
+                    end
+                    if not partial and name:find(fragment, 1, true) then
+                        partial = child
+                    end
+                end
+            end
+        end
+    end
+    return partial
+end
+
+function S.ensureSelectedWeapon()
+    if Autofarm.enabled and (Autofarm.miningBusy or Autofarm._oreHuntMode) and not Combat._killingWorm then
+        return false
+    end
+    local tool = S.findToolByFragment(Combat.weaponName)
+    if not tool then
+        return false
+    end
+    if S.getEquippedTool() == tool then
+        return true
+    end
+    S.callEquipTool(tool)
+    return S.getEquippedTool() == tool
+end
+
+function S.listCombatToolNames()
+    local names, seen = {}, {}
+    for _, container in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+        if container then
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("Tool") and S.isCombatTool(child) and not seen[child.Name] then
+                    seen[child.Name] = true
+                    names[#names + 1] = child.Name
+                end
+            end
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+function S.scanNearbyMobNames(range)
+    local counts, order = {}, {}
+    for _, mob in ipairs(S.findHostileMobsInRange(range or 150)) do
+        local name = S.getMobTypeName(mob)
+        if not counts[name] then
+            counts[name] = 0
+            order[#order + 1] = name
+        end
+        counts[name] += 1
+    end
+    table.sort(order)
+    local parts = {}
+    for _, name in ipairs(order) do
+        parts[#parts + 1] = name .. " x" .. counts[name]
+    end
+    return parts
+end
+
+-- Safe Mode: client-side damage avoidance. Damage is decided by the server, so
+-- this cannot make you literally invulnerable: it kills mobs from range first
+-- (kill aura) and keeps you out of their attack hitboxes (dodge).
+function S.setSafeMode(enabled)
+    enabled = enabled == true
+    if enabled == (Combat.safeMode == true) then
+        return
+    end
+    Combat.safeMode = enabled
+    if enabled then
+        Combat._safePrev = { aura = Combat.killAura == true, dodge = Combat.dodgeHitbox == true }
+        if not Combat.killAura then
+            S.setKillAura(true)
+        end
+        if not Combat.dodgeHitbox then
+            S.setDodgeHitbox(true)
+        end
+    else
+        local prev = Combat._safePrev or {}
+        Combat._safePrev = nil
+        if not prev.aura then
+            S.setKillAura(false)
+        end
+        if not prev.dodge then
+            S.setDodgeHitbox(false)
+        end
+    end
+end
+
+-- Rare drop notifier: notifies when the count of a matching tool in
+-- Character + Backpack goes UP (equip/unequip moves do not retrigger).
+local function countByName()
+    local counts = {}
+    for _, container in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+        if container then
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("Tool") then
+                    counts[child.Name] = (counts[child.Name] or 0) + 1
+                end
+            end
+        end
+    end
+    return counts
+end
+
+function S.isRareName(name)
+    local lower = string.lower(tostring(name or ""))
+    for _, frag in ipairs(Combat.rarePatterns or {}) do
+        if frag ~= "" and lower:find(frag, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function S.setRareDropNotify(enabled)
+    Combat.rareNotify = enabled == true
+    S.disconnectAll("rareDropBackpack")
+    S.disconnectAll("rareDropChar")
+    S.disconnectAll("rareDropCharAdded")
+    if not Combat.rareNotify then
+        return
+    end
+
+    local last = countByName()
+    local function check()
+        local now = countByName()
+        for name, n in pairs(now) do
+            if n > (last[name] or 0) and S.isRareName(name) then
+                S.notify("Rare Drop", "Got " .. name .. "!", 8)
+            end
+        end
+        last = now
+    end
+
+    local function hook()
+        S.disconnectAll("rareDropBackpack")
+        S.disconnectAll("rareDropChar")
+        local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if backpack then
+            State.connections.rareDropBackpack = backpack.ChildAdded:Connect(function()
+                S.safe("rareDrop", check)
+            end)
+        end
+        local char = LocalPlayer.Character
+        if char then
+            State.connections.rareDropChar = char.ChildAdded:Connect(function()
+                S.safe("rareDrop", check)
+            end)
+        end
+        last = countByName()
+    end
+
+    hook()
+    State.connections.rareDropCharAdded = LocalPlayer.CharacterAdded:Connect(function()
+        task.wait(1)
+        if Combat.rareNotify then
+            hook()
+        end
+    end)
 end
 
 function S.setKillAura(enabled)
@@ -21232,7 +21839,7 @@ function S.refreshEspSystem()
                 end
             end
 
-            task.wait(Esp.oresEnabled and 0.12 or 0.2)
+            task.wait((Esp.oresEnabled and 0.12 or 0.2) * (Stability.fpsSaver and 4 or 1))
         end
 
         S.clearEspVisuals()
@@ -24755,6 +25362,48 @@ function S.buildAutofarmTab(Window)
         end,
     })
 
+    FarmTab:CreateDropdown({
+        Name = "Equip Set Preference",
+        Options = GEAR_SET_OPTIONS,
+        CurrentOption = { GearEquip.preferSet },
+        MultipleOptions = false,
+        Flag = "terra_gear_prefer_set",
+        Callback = function(option)
+            local choice = S.resolveDropdownChoice(option)
+            if choice ~= "Best (auto)" and GEAR_SETS[choice] == nil then
+                choice = "Best (auto)"
+            end
+            GearEquip.preferSet = choice
+            GearEquip.slotBest = {}
+            GearEquip.triedAt = {}
+            S.notify("Equip Best", "Set preference: " .. choice, 4)
+        end,
+    })
+
+    FarmTab:CreateButton({
+        Name = "Equip Best Now (carried armor)",
+        Callback = function()
+            S.safe("equipBestNow", function()
+                local wasEnabled, wasCategories = GearEquip.enabled, GearEquip.categories
+                if not wasEnabled then
+                    GearEquip.categories = { "Pickaxe", "Sword", "Armor" }
+                    GearEquip.enabled = true
+                end
+                GearEquip.ownedBusy = false
+                local worn, found = S.runOwnedArmorPass(true)
+                if not wasEnabled then
+                    GearEquip.enabled = false
+                    GearEquip.categories = wasCategories
+                end
+                S.notify(
+                    "Equip Best",
+                    ("Armor carried: %d, newly worn: %d (set: %s)"):format(found, worn, GearEquip.preferSet),
+                    6
+                )
+            end)
+        end,
+    })
+
     FarmTab:CreateSection("Drops")
 
     FarmTab:CreateSlider({
@@ -24785,6 +25434,35 @@ function S.buildAutofarmTab(Window)
         Flag = "terra_af_sell_gear",
         Callback = function(value)
             Autofarm.sellGear = value == true
+        end,
+    })
+
+    FarmTab:CreateInput({
+        Name = "Never sell (names, comma separated)",
+        PlaceholderText = "default: excalibur, kings, phoenix, goblinking",
+        RemoveTextAfterFocusLost = false,
+        Flag = "terra_af_sell_keep_names",
+        Callback = function(text)
+            Autofarm.sellKeepNames = S.parseCsvList(text)
+        end,
+    })
+
+    FarmTab:CreateInput({
+        Name = "Never sell rarities (comma separated)",
+        PlaceholderText = "e.g. epic, legendary",
+        RemoveTextAfterFocusLost = false,
+        Flag = "terra_af_sell_keep_rarities",
+        Callback = function(text)
+            Autofarm.sellKeepRarities = S.parseCsvList(text)
+        end,
+    })
+
+    FarmTab:CreateToggle({
+        Name = "Never Sell Mutated Items",
+        CurrentValue = Autofarm.sellKeepMutated == true,
+        Flag = "terra_af_sell_keep_mutated",
+        Callback = function(value)
+            Autofarm.sellKeepMutated = value == true
         end,
     })
 
@@ -25469,6 +26147,139 @@ function S.buildCombatTab(Window)
         Flag = "terra_dodge_under_depth",
         Callback = function(value)
             Combat.dodgeUnderDepth = value
+        end,
+    })
+
+    CombatTab:CreateSection("Kill Selected Mobs")
+    CombatTab:CreateParagraph({
+        Title = "Target filter",
+        Content = "Kill aura only hits mobs whose name contains one of these words. Leave empty to hit every mob.",
+    })
+    CombatTab:CreateInput({
+        Name = "Target mobs (comma separated)",
+        PlaceholderText = "e.g. worm, goblin  (empty = all)",
+        RemoveTextAfterFocusLost = false,
+        Flag = "terra_combat_target_mobs",
+        Callback = function(text)
+            Combat.targetMobs = S.parseCsvList(text)
+        end,
+    })
+    CombatTab:CreateButton({
+        Name = "Scan Nearby Mob Names",
+        Callback = function()
+            S.safe("scanMobs", function()
+                local parts = S.scanNearbyMobNames(150)
+                S.notify("Combat", #parts > 0 and table.concat(parts, ", ") or "No hostile mobs within 150 studs", 8)
+            end)
+        end,
+    })
+    CombatTab:CreateInput({
+        Name = "Weapon (name contains)",
+        PlaceholderText = "e.g. excalibur  (empty = best damage)",
+        RemoveTextAfterFocusLost = false,
+        Flag = "terra_combat_weapon_name",
+        Callback = function(text)
+            Combat.weaponName = (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+        end,
+    })
+    CombatTab:CreateButton({
+        Name = "Use Currently Equipped Weapon",
+        Callback = function()
+            S.safe("useEquipped", function()
+                local tool = S.getEquippedTool()
+                if tool and S.isCombatTool(tool) then
+                    Combat.weaponName = tool.Name
+                    S.notify("Combat", "Weapon set: " .. tool.Name, 4)
+                else
+                    S.notify("Combat", "Equip a weapon first", 3)
+                end
+            end)
+        end,
+    })
+    CombatTab:CreateButton({
+        Name = "List My Weapons",
+        Callback = function()
+            S.safe("listWeapons", function()
+                local names = S.listCombatToolNames()
+                S.notify("Combat", #names > 0 and table.concat(names, ", ") or "No combat tools found", 8)
+            end)
+        end,
+    })
+
+    CombatTab:CreateSection("Safe Mode")
+    CombatTab:CreateParagraph({
+        Title = "Anti-damage",
+        Content = "Turns on Kill Aura + Dodge together so mobs die or miss before they reach you. Damage is server-side, so this reduces hits but is not true invulnerability.",
+    })
+    CombatTab:CreateToggle({
+        Name = "Safe Mode (Aura + Dodge)",
+        CurrentValue = Combat.safeMode == true,
+        Flag = "terra_combat_safe_mode",
+        Callback = function(value)
+            S.safe("safeMode", S.setSafeMode, value == true)
+            S.notify("Combat", value and "Safe Mode ON" or "Safe Mode OFF", 3)
+        end,
+    })
+
+    CombatTab:CreateSection("Stability")
+    CombatTab:CreateToggle({
+        Name = "Watchdog (auto-recover stuck farm)",
+        CurrentValue = Stability.watchdog == true,
+        Flag = "terra_watchdog",
+        Callback = function(value)
+            S.safe("watchdog", S.setWatchdog, value == true)
+            S.notify("Watchdog", value and "ON" or "OFF", 3)
+        end,
+    })
+    CombatTab:CreateSlider({
+        Name = "Watchdog Timeout (sec)",
+        Range = { 20, 180 },
+        Increment = 5,
+        CurrentValue = Stability.watchdogTimeout,
+        Flag = "terra_watchdog_timeout",
+        Callback = function(value)
+            Stability.watchdogTimeout = math.clamp(math.floor(value), 20, 180)
+        end,
+    })
+    CombatTab:CreateToggle({
+        Name = "Auto Rejoin on Disconnect",
+        CurrentValue = Stability.autoRejoin == true,
+        Flag = "terra_auto_rejoin",
+        Callback = function(value)
+            S.safe("autoRejoin", S.setAutoRejoin, value == true)
+            S.notify("Auto Rejoin", value and "ON" or "OFF", 3)
+        end,
+    })
+    CombatTab:CreateToggle({
+        Name = "FPS Saver (less ESP + effects)",
+        CurrentValue = Stability.fpsSaver == true,
+        Flag = "terra_fps_saver",
+        Callback = function(value)
+            S.safe("fpsSaver", S.setFpsSaver, value == true)
+            S.notify("FPS Saver", value and "ON" or "OFF", 3)
+        end,
+    })
+
+    CombatTab:CreateSection("Rare Drops")
+    CombatTab:CreateToggle({
+        Name = "Notify Rare Drops",
+        CurrentValue = Combat.rareNotify == true,
+        Flag = "terra_rare_notify",
+        Callback = function(value)
+            S.safe("rareNotify", S.setRareDropNotify, value == true)
+            S.notify("Combat", value and "Rare drop alerts ON" or "Rare drop alerts OFF", 3)
+        end,
+    })
+    CombatTab:CreateInput({
+        Name = "Rare names (comma separated)",
+        PlaceholderText = "default: excalibur, kings, kingslayer, phoenix",
+        RemoveTextAfterFocusLost = false,
+        Flag = "terra_rare_patterns",
+        Callback = function(text)
+            local list = S.parseCsvList(text)
+            if #list > 0 then
+                Combat.rarePatterns = list
+            end
         end,
     })
 end
