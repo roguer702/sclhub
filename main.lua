@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.34",
+    version = "1.1.35",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -12897,6 +12897,43 @@ function S.runOwnedArmorPass(force)
     return worn, found
 end
 
+-- Carried pickaxe / sword upgrade: if the tool you HOLD is a pickaxe or sword
+-- and a better one of the same kind is in your bag (set preference included),
+-- swap to it. With nothing held and autofarm idle, hold the best pickaxe.
+function S.pickaxeScore(tool)
+    return S.tierFromKeys(S.normalizeGearToken(tool.Name), PICKAXE_TIER_KEYS) + S.gearSetBonus(tool.Name)
+end
+
+function S.swordScore(tool)
+    return S.getToolDamageScore(tool) + S.gearSetBonus(tool.Name) * 100000
+end
+
+function S.runOwnedToolPass(force)
+    if Combat.busy then
+        return 0
+    end
+    local held = S.getEquippedTool()
+    local target
+    if held and S.isPickaxeTool(held) and S.gearCategoryEnabled("Pickaxe") then
+        local best = S.findBestPickaxe()
+        if best and best ~= held and S.pickaxeScore(best) > S.pickaxeScore(held) then
+            target = best
+        end
+    elseif held and S.isSwordTool(held) and S.gearCategoryEnabled("Sword") then
+        local best = S.findBestSwordTool()
+        if best and best ~= held and S.swordScore(best) > S.swordScore(held) then
+            target = best
+        end
+    elseif not held and (force or not Autofarm.enabled) and S.gearCategoryEnabled("Pickaxe") then
+        target = S.findBestPickaxe()
+    end
+    if target and target.Parent then
+        S.callEquipTool(target)
+        return 1
+    end
+    return 0
+end
+
 function S.runAutoEquipBestPass()
     if not GearEquip.enabled or GearEquip.busy then
         return 0
@@ -12961,6 +12998,9 @@ function S.runAutoEquipBestPass()
 
     pcall(function()
         equippedCount += (S.runOwnedArmorPass(false))
+    end)
+    pcall(function()
+        equippedCount += S.runOwnedToolPass(false)
     end)
 
     GearEquip.busy = false
@@ -23747,6 +23787,103 @@ function S.configTryAutoload()
     end)
 end
 
+-- ========== AUTO SAVE / RESTORE (settings survive rejoin) ==========
+-- Every UI flag is saved to klze_hub_configs/autosave.json whenever it changes
+-- (checked every 8s) and restored at startup, so nothing needs reconfiguring.
+local AUTOSAVE_NAME = "autosave"
+local AUTOSAVE_LOBBY_PLACE = 101906032112547
+local AUTOSAVE_SKIP = {
+    terra_autofarm = true, -- master switch: use "Resume Autofarm After Rejoin" instead
+    terra_shop_depth_hud = true,
+    terra_shop_hud_alerts = true,
+    terra_shop_check_all = true,
+    terra_shop_auto_buy = true,
+    terra_af_ore_worms = true,
+    klze_dtec_drill_depth_m = true,
+    klze_dtec_player_depth_m = true,
+    klze_farm_drill_depth_m = true,
+    klze_farm_player_depth_m = true,
+}
+
+function S.autosaveCapture()
+    local payload = S.configCapture()
+    payload.savedAt = nil
+    for name in pairs(payload.flags) do
+        if AUTOSAVE_SKIP[name] or name:find("^terra_shop_watch_") then
+            payload.flags[name] = nil
+        end
+    end
+    return payload
+end
+
+function S.autosaveWrite()
+    if not S._autosaveReady or not S.configHasFileApi() then
+        return false
+    end
+    if not Rayfield or not Rayfield.Flags or not next(Rayfield.Flags) then
+        return false
+    end
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, S.autosaveCapture())
+    if not ok or encoded == S._autosaveLast then
+        return false
+    end
+    S.configEnsureFolder()
+    if pcall(writefile, S.configGetPath(AUTOSAVE_NAME), encoded) then
+        S._autosaveLast = encoded
+        return true
+    end
+    return false
+end
+
+function S.autosaveLoad()
+    if not S.configHasFileApi() then
+        return false, "no file api"
+    end
+    local path = S.configGetPath(AUTOSAVE_NAME)
+    if typeof(isfile) == "function" and not isfile(path) then
+        return false, "no autosave yet"
+    end
+    local readOk, raw = pcall(readfile, path)
+    if not readOk then
+        return false, tostring(raw)
+    end
+    local decodeOk, payload = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not decodeOk then
+        return false, "invalid autosave"
+    end
+    return S.configApply(payload)
+end
+
+function S.autosaveStart()
+    if S._autosaveStarted then
+        return
+    end
+    S._autosaveStarted = true
+    task.spawn(function()
+        task.wait(1)
+        local ok, err = S.autosaveLoad()
+        if ok then
+            S.notify("Config", "Settings restored from autosave", 4)
+        else
+            S.hubLog("Autosave not loaded: " .. tostring(err))
+        end
+        task.wait(4) -- let restored callbacks settle before the first write
+        S._autosaveReady = true
+
+        local resume = Rayfield and Rayfield.Flags and Rayfield.Flags.terra_resume_autofarm
+        if ok and resume and resume.CurrentValue == true and game.PlaceId ~= AUTOSAVE_LOBBY_PLACE then
+            task.wait(2)
+            S.notify("Autofarm", "Resuming after rejoin", 4)
+            S.configApplyFlagValue("terra_autofarm", true)
+        end
+
+        while S._klzeLibrary do
+            task.wait(8)
+            S.safe("autosave", S.autosaveWrite)
+        end
+    end)
+end
+
 function S.bindDepthReadout(kind, slider)
     if not slider then
         return
@@ -25381,6 +25518,43 @@ function S.buildAutofarmTab(Window)
     })
 
     FarmTab:CreateButton({
+        Name = "Equip Best Pickaxe",
+        Callback = function()
+            S.safe("equipBestPickaxe", function()
+                local tool = S.findBestPickaxe()
+                if tool then
+                    S.callEquipTool(tool)
+                    S.notify("Equip Best", "Pickaxe: " .. tool.Name, 4)
+                else
+                    S.notify("Equip Best", "No pickaxe found", 3)
+                end
+            end)
+        end,
+    })
+
+    FarmTab:CreateButton({
+        Name = "Equip Best Sword",
+        Callback = function()
+            S.safe("equipBestSword", function()
+                local tool = S.findBestSwordTool()
+                if tool then
+                    S.callEquipTool(tool)
+                    S.notify("Equip Best", "Sword: " .. tool.Name, 4)
+                else
+                    S.notify("Equip Best", "No sword found", 3)
+                end
+            end)
+        end,
+    })
+
+    FarmTab:CreateToggle({
+        Name = "Resume Autofarm After Rejoin",
+        CurrentValue = false,
+        Flag = "terra_resume_autofarm",
+        Callback = function() end,
+    })
+
+    FarmTab:CreateButton({
         Name = "Equip Best Now (carried armor)",
         Callback = function()
             S.safe("equipBestNow", function()
@@ -26851,6 +27025,7 @@ function S.buildUI()
         S.trySetRayfieldFlag("terra_fullbright", true, true)
     end)
     S.notify(HUB_NAME, "UI loaded successfully", 5)
+    pcall(S.autosaveStart)
     S._uiReady = true
 end
 
