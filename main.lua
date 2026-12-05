@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.38",
+    version = "1.1.40",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -7219,7 +7219,77 @@ function S.bagPickup(item)
 end
 
 -- Fire OK ≠ stored. Confirm bag fill or item left Workspace.Items.
+-- The game now STORES world items with CarryInventoryService:Pickup(item) (the
+-- "Pickup"/"Store" key), not with InteractionService:Interact. Same call the
+-- game's own DragController:PickUpTarget makes, with the same exclusions.
+function S.storeWorldItem(item)
+    local svc = Services.CarryInventoryService
+    if not svc or not item or not item.Parent then
+        return false
+    end
+    local itemsFolder = Workspace:FindFirstChild("Items")
+    if not itemsFolder or not item:IsDescendantOf(itemsFolder) then
+        return false
+    end
+    local top = item
+    while top.Parent and top.Parent ~= itemsFolder do
+        top = top.Parent
+    end
+    if top.Name == "Money_Sack" or top.Name == "SoulOrb"
+        or top:GetAttribute("DeathChest") == true
+        or top:GetAttribute("AdventureQuestProtected") == true
+        or top:GetAttribute("CraftedPlaceable") == true
+        or CollectionService:HasTag(top, "ShopItem") then
+        return false
+    end
+
+    pcall(S.setDragTarget, top) -- the game pickups what DragController targets
+    local ok, success = S.callService(svc, "Pickup", top)
+    task.wait(0.06)
+    local gone = (not top.Parent) or not top:IsDescendantOf(itemsFolder)
+    return gone or (ok and success == true)
+end
+
+-- Gear, gems, corpses and scrap are always stored (the game's ShouldStore).
+function S.shouldStoreItem(item)
+    if S.getGearItemCategory(item) then
+        return true
+    end
+    local category = item:GetAttribute("Category")
+    if category == "Corpse" or category == "Scrap" or item:GetAttribute("DisplayCategory") == "Gem" then
+        return true
+    end
+    return false
+end
+
 function S.sackPickupVerified(item)
+    if not item or not item.Parent then
+        return false
+    end
+    local hasStore = Services.CarryInventoryService ~= nil
+    -- Store-first for gear/gems, and for everything once the old sack path keeps failing.
+    if hasStore and (os.clock() < (S._storeFirstUntil or 0) or S.shouldStoreItem(item)) then
+        if S.storeWorldItem(item) then
+            return true
+        end
+    end
+    if S.sackPickupLegacy(item) then
+        S._sackFailStreak = 0
+        return true
+    end
+    if hasStore then
+        S._sackFailStreak = (S._sackFailStreak or 0) + 1
+        if S._sackFailStreak >= 3 then
+            S._storeFirstUntil = os.clock() + 120
+        end
+        if S.storeWorldItem(item) then
+            return true
+        end
+    end
+    return false
+end
+
+function S.sackPickupLegacy(item)
     if not item or not item.Parent then
         return false
     end
@@ -12788,7 +12858,25 @@ function S.equipWorldGearItem(item)
     end
 
     local ok = false
-    if Services.InteractionService then
+    local stored = false
+    -- Sword / pickaxe / armor are STORED into the carry inventory first, then the
+    -- owned passes wear the armor or swap to the better tool.
+    if Services.CarryInventoryService then
+        stored = S.storeWorldItem(item)
+        if stored then
+            ok = true
+            task.wait(0.25)
+            pcall(function()
+                if category == "Armor" then
+                    S.runOwnedArmorPass(true)
+                else
+                    S.runOwnedToolPass(true)
+                end
+            end)
+        end
+    end
+
+    if not stored and Services.InteractionService then
         ok = pcall(function()
             Services.InteractionService:Interact(item)
         end) or ok
@@ -12798,7 +12886,7 @@ function S.equipWorldGearItem(item)
         end) or ok
     end
 
-    if category ~= "Armor" and item:IsA("Tool") and Services.ToolService then
+    if not stored and category ~= "Armor" and item:IsA("Tool") and Services.ToolService then
         S.callEquipTool(item)
         ok = true
     end
@@ -13532,16 +13620,57 @@ function S.isTreasureChest(inst)
     return S.chestHasProximityPrompt(model) or S.chestHasOpenMethod(model)
 end
 
-function S.markChestLocked(inst)
+local function chestPosKey(inst)
+    local pos = S.getInstancePosition(inst) or S.getItemPosition(inst)
+    if typeof(pos) ~= "Vector3" then
+        return nil
+    end
+    return string.format("%d:%d:%d", math.floor(pos.X / 6), math.floor(pos.Y / 6), math.floor(pos.Z / 6))
+end
+
+function S.markChestLocked(inst, seconds)
     if not inst then
         return
     end
     Autofarm.lockedChestSkip = Autofarm.lockedChestSkip or {}
-    local untilTick = tick() + 120 -- skip ~2 min (boss lock or failed open)
+    local untilTick = tick() + (tonumber(seconds) or 120) -- default ~2 min (boss lock or failed open)
+    local posKey = chestPosKey(inst)
+    if posKey then
+        Autofarm.lockedChestPos = Autofarm.lockedChestPos or {}
+        Autofarm.lockedChestPos[posKey] = untilTick
+    end
     Autofarm.lockedChestSkip[inst] = untilTick
     local model = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
     if model then
         Autofarm.lockedChestSkip[model] = untilTick
+    end
+end
+
+-- A chest that is still openable right after we tried to open it did NOT open.
+-- Locked chests (e.g. dungeon tier 5) do not always show a recognisable message,
+-- so after 2 failed opens the chest is treated as locked and skipped for 15 min
+-- instead of being forced again every few seconds.
+function S.noteChestOpenFailure(chest)
+    if not chest then
+        return
+    end
+    Autofarm.chestFailCount = Autofarm.chestFailCount or setmetatable({}, { __mode = "k" })
+    local n = (Autofarm.chestFailCount[chest] or 0) + 1
+    Autofarm.chestFailCount[chest] = n
+    if n >= 2 then
+        S.markChestLocked(chest, 900)
+        if os.clock() - (Autofarm._lockedNoteAt or 0) > 20 then
+            Autofarm._lockedNoteAt = os.clock()
+            S.notify("Auto Chest", "Chest won't open (locked?) - skipped", 4)
+        end
+    else
+        S.markChestLocked(chest, 10)
+    end
+end
+
+function S.resetChestFailure(chest)
+    if chest and Autofarm.chestFailCount then
+        Autofarm.chestFailCount[chest] = nil
     end
 end
 
@@ -13550,6 +13679,14 @@ function S.isChestMarkedLocked(inst)
         return false
     end
     Autofarm.lockedChestSkip = Autofarm.lockedChestSkip or {}
+    local posKey = chestPosKey(inst)
+    local posUntil = posKey and Autofarm.lockedChestPos and Autofarm.lockedChestPos[posKey]
+    if posUntil then
+        if tick() < posUntil then
+            return true
+        end
+        Autofarm.lockedChestPos[posKey] = nil
+    end
     local function check(obj)
         local untilTick = Autofarm.lockedChestSkip[obj]
         if not untilTick then
@@ -13568,7 +13705,56 @@ function S.isChestMarkedLocked(inst)
     return model ~= nil and check(model)
 end
 
+-- The server tells the client "chest is locked" through NotificationController
+-- .PlayNotification. Reading it there is reliable; scanning GUI text is not (toasts
+-- fade out and can be gone by the time we look).
+function S.onGameNotification(text)
+    if type(text) ~= "string" then
+        return
+    end
+    local t = string.lower(text)
+    if (t:find("lock", 1, true) and not t:find("unlock", 1, true))
+        or (t:find("need", 1, true) and t:find("key", 1, true))
+        or t:find("cannot be opened", 1, true) then
+        S._lastLockToast = os.clock()
+        S._lastLockToastText = text
+    end
+end
+
+function S.hookNotifications()
+    if S._notifHooked then
+        return
+    end
+    task.spawn(function()
+        for _ = 1, 15 do
+            local knit = S.getKnit()
+            local ok, ctrl = pcall(function()
+                return knit and knit.GetController("NotificationController")
+            end)
+            if ok and ctrl and type(ctrl.PlayNotification) == "function" then
+                local original = ctrl.PlayNotification
+                ctrl.PlayNotification = function(...)
+                    local a, b = ...
+                    pcall(S.onGameNotification, type(a) == "string" and a or b)
+                    return original(...)
+                end
+                S._notifHooked = true
+                return
+            end
+            task.wait(2)
+        end
+    end)
+end
+
+-- Call right before each chest open attempt: only toasts AFTER this count.
+function S.beginChestAttempt()
+    S._chestAttemptAt = os.clock()
+end
+
 function S.playerGuiSaysChestLocked()
+    if S._lastLockToast and S._chestAttemptAt and S._lastLockToast >= S._chestAttemptAt then
+        return true
+    end
     local pg = LocalPlayer:FindFirstChild("PlayerGui")
     if not pg then
         return false
@@ -13579,6 +13765,11 @@ function S.playerGuiSaysChestLocked()
             if t:find("chest is locked", 1, true)
                 or t:find("this chest is locked", 1, true)
                 or (t:find("locked", 1, true) and t:find("chest", 1, true))
+                or (t:find("unlock", 1, true) and (t:find("boss", 1, true) or t:find("key", 1, true) or t:find("defeat", 1, true)))
+                or ((t:find("need", 1, true) or t:find("require", 1, true)) and t:find("key", 1, true))
+                or t:find("cannot be opened", 1, true)
+                or t:find("can't open", 1, true)
+                or t:find("cannot open", 1, true)
             then
                 if gui.Visible ~= false then
                     local parent = gui.Parent
@@ -13600,7 +13791,7 @@ function S.isChestPadlocked(inst)
         return true
     end
 
-    local function attrLocked(obj)
+    local function attrLocked(obj, generic)
         if not obj then
             return false
         end
@@ -13625,6 +13816,28 @@ function S.isChestPadlocked(inst)
         if type(keyAttr) == "string" and keyAttr ~= "" then
             return true
         end
+        if generic == false then
+            return false
+        end
+        -- Any other lock-ish attribute (tier/boss gated chests use their own names).
+        for attrName, value in pairs(obj:GetAttributes()) do
+            local ln = string.lower(tostring(attrName))
+            if ln:find("unlock", 1, true) then
+                if value == false then
+                    return true
+                end
+            elseif ln:find("lock", 1, true) or ln:find("sealed", 1, true) or ln:find("barred", 1, true) then
+                if value == true or (type(value) == "string" and value ~= "") or (type(value) == "number" and value > 0) then
+                    return true
+                end
+            end
+        end
+        for _, tag in ipairs(CollectionService:GetTags(obj)) do
+            local lt = string.lower(tag)
+            if lt:find("lock", 1, true) and not lt:find("unlock", 1, true) then
+                return true
+            end
+        end
         return false
     end
 
@@ -13647,7 +13860,8 @@ function S.isChestPadlocked(inst)
 
     -- Prompt text can say Locked / Requires Key.
     for _, desc in ipairs(inst:GetDescendants()) do
-        if attrLocked(desc) then
+        -- Generic attribute/tag scan only on prompts and models (this runs per chest in ESP).
+        if attrLocked(desc, desc:IsA("ProximityPrompt") or desc:IsA("Model")) then
             return true
         end
         if desc:IsA("ProximityPrompt") then
@@ -13903,6 +14117,7 @@ function S.openChestInstant(chest)
     end
 
     local mesh = chest:FindFirstChild("Chest", true) or chest:FindFirstChildWhichIsA("BasePart", true)
+    S.beginChestAttempt()
     if Services.InteractionService then
         pcall(function()
             Services.InteractionService:Interact(chest)
@@ -13922,11 +14137,17 @@ function S.openChestInstant(chest)
     end
 
     local held = S.holdChestInteract(chest)
-    task.wait(0.2)
+    task.wait(0.35)
 
     -- Open only. Loot stays on the ground for Auto Loot.
-    if held == false or S.playerGuiSaysChestLocked() then
-        S.markChestLocked(chest)
+    local lockedMsg = held == false or S.playerGuiSaysChestLocked()
+    local didNotOpen = not lockedMsg and chest.Parent ~= nil and S.chestHasProximityPrompt(chest)
+    if lockedMsg or didNotOpen then
+        if lockedMsg then
+            S.markChestLocked(chest)
+        else
+            S.noteChestOpenFailure(chest)
+        end
         S.clearFollowPlatformLock()
         if not wasPlatform then
             S.setFollowPlatform(false)
@@ -13943,6 +14164,7 @@ function S.openChestInstant(chest)
         return false
     end
 
+    S.resetChestFailure(chest)
     S.clearFollowPlatformLock()
     if not wasPlatform then
         S.setFollowPlatform(false)
@@ -20840,6 +21062,7 @@ function S.autofarmVisitChest(chest)
         end
         task.wait(0.2)
         local coresBefore = tonumber(LocalPlayer:GetAttribute("Cores")) or 0
+        S.beginChestAttempt()
         forceChestServerOpen()
         S.holdChestInteract(chest)
         forceChestServerOpen()
@@ -20872,7 +21095,13 @@ function S.autofarmVisitChest(chest)
     end
 
     Autofarm.lockedChestSkip = Autofarm.lockedChestSkip or {}
-    Autofarm.lockedChestSkip[chest] = tick() + (ok and 25 or 4)
+    if ok then
+        S.resetChestFailure(chest)
+        Autofarm.lockedChestSkip[chest] = tick() + 25
+    else
+        -- Was: skip only 4s, so a locked tier-5 chest was forced again and again.
+        S.noteChestOpenFailure(chest)
+    end
     return ok == true
 end
 
@@ -23064,6 +23293,7 @@ local OPTIONAL_SERVICES = {
     "PlayerService", "QuestService", "DrillService", "TeleportManagerService", "ClassService",
     "SpectateService", "CutSceneService", "DragService", "BadgeAwardingService",
     "AdminCommandService", "ArmoryChestService", "StationService", "ArmorSaleStandService",
+    "CarryInventoryService",
 }
 
 function S.bindServices()
@@ -27115,6 +27345,7 @@ function S.buildUI()
         S.trySetRayfieldFlag("terra_fullbright", true, true)
     end)
     S.notify(HUB_NAME, "UI loaded successfully", 5)
+    pcall(S.hookNotifications)
     pcall(S.autosaveStart)
     S._uiReady = true
 end
