@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.35",
+    version = "1.1.37",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -17033,6 +17033,21 @@ function S.runAutofarmCycle()
         return
     end
 
+    -- Core Run (chests only) used to skip Equip Best completely, so armor dropped by
+    -- chests (Kings/Phoenix...) or already carried was never worn. Run it here too.
+    if S.coreChestsOnly() and Autofarm.autoEquipBest then
+        GearEquip.categories = { "Pickaxe", "Sword", "Armor" }
+        GearEquip.range = GEAR_EQUIP_MAX_STUDS
+        if not GearEquip.enabled then
+            S.setAutofarmEquipBest(true)
+        end
+        if tick() - (Autofarm._lastEquipBestAt or 0) >= 6 then
+            Autofarm._lastEquipBestAt = tick()
+            S.farmLog("equip best", "core run")
+            S.safe("coreEquipBest", S.runAutoEquipBestPass)
+        end
+    end
+
     -- Auto Ores: don't run Equip Best every cycle (bring/interact softlocks cruise for 20-40s).
     if not S.coreChestsOnly() and Autofarm.autoEquipBest and not Autofarm.oreUnderEnabled then
         GearEquip.categories = { "Pickaxe", "Sword", "Armor" }
@@ -23042,29 +23057,45 @@ function S.setFly(enabled)
 end
 
 -- ========== KNIT BOOTSTRAP ==========
+-- Each service is bound on its own: one missing/renamed service (the game
+-- removed ArmoryShopService) must not leave every later service unbound.
+local REQUIRED_SERVICES = { "ToolService", "InteractionService", "ShopService", "CurrencyService", "PlayerDataService" }
+local OPTIONAL_SERVICES = {
+    "PlayerService", "QuestService", "DrillService", "TeleportManagerService", "ClassService",
+    "SpectateService", "CutSceneService", "DragService", "BadgeAwardingService",
+    "AdminCommandService", "ArmoryChestService", "StationService", "ArmorSaleStandService",
+}
+
 function S.bindServices()
     local knit = S.getKnit()
     if not knit then
         return false, "Knit module not found"
     end
 
-    Services.PlayerService = knit.GetService("PlayerService")
-    Services.ToolService = knit.GetService("ToolService")
-    Services.QuestService = knit.GetService("QuestService")
-    Services.CurrencyService = knit.GetService("CurrencyService")
-    Services.DrillService = knit.GetService("DrillService")
-    Services.TeleportManagerService = knit.GetService("TeleportManagerService")
-    Services.ClassService = knit.GetService("ClassService")
-    Services.PlayerDataService = knit.GetService("PlayerDataService")
-    Services.SpectateService = knit.GetService("SpectateService")
-    Services.CutSceneService = knit.GetService("CutSceneService")
-    Services.ShopService = knit.GetService("ShopService")
-    Services.InteractionService = knit.GetService("InteractionService")
-    Services.DragService = knit.GetService("DragService")
-    Services.ArmoryShopService = knit.GetService("ArmoryShopService")
-    Services.BadgeAwardingService = knit.GetService("BadgeAwardingService")
-    Services.AdminCommandService = knit.GetService("AdminCommandService")
+    local missingRequired, missingOptional = {}, {}
+    local function bind(name, required)
+        local ok, svc = pcall(knit.GetService, name)
+        if ok and svc then
+            Services[name] = svc
+        else
+            Services[name] = nil
+            table.insert(required and missingRequired or missingOptional, name)
+        end
+    end
 
+    for _, name in ipairs(REQUIRED_SERVICES) do
+        bind(name, true)
+    end
+    for _, name in ipairs(OPTIONAL_SERVICES) do
+        bind(name, false)
+    end
+
+    if #missingOptional > 0 then
+        S.hubLog("Optional services missing: " .. table.concat(missingOptional, ", "))
+    end
+    if #missingRequired > 0 then
+        return false, "Missing services: " .. table.concat(missingRequired, ", ")
+    end
     return true
 end
 
@@ -23157,7 +23188,11 @@ function S.connectServicesAsync()
             return
         end
 
-        local bindOk, bindErr = pcall(S.bindServices)
+        local callOk, bindOk, bindErr = pcall(S.bindServices)
+        if not callOk then
+            bindErr = bindOk
+            bindOk = false
+        end
         if bindOk then
             S.hubLog("Services bound")
             S.connectAutoUpgrade()
@@ -23168,7 +23203,7 @@ function S.connectServicesAsync()
             S.notify(HUB_NAME, "Game services connected", 4)
         else
             S.hubLog("Bind error: " .. tostring(bindErr))
-            S.notify(HUB_NAME, "Failed to bind services", 5)
+            S.notify(HUB_NAME, "Failed to bind services: " .. tostring(bindErr), 8)
         end
     end)
 end
