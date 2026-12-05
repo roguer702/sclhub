@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.37",
+    version = "1.1.38",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -23823,11 +23823,14 @@ function S.configTryAutoload()
 end
 
 -- ========== AUTO SAVE / RESTORE (settings survive rejoin) ==========
--- Every UI flag is saved to klze_hub_configs/autosave.json whenever it changes
--- (checked every 8s) and restored at startup, so nothing needs reconfiguring.
+-- Uses the UI library's own SaveManager. Its Load() calls widget:SetValue(), which
+-- runs every Callback, so Auto Equip Best, set preference, chest types etc. are
+-- really re-applied. (The old adapter Set() only moved the widget, callbacks were
+-- suppressed: options LOOKED restored but the features stayed off.)
 local AUTOSAVE_NAME = "autosave"
 local AUTOSAVE_LOBBY_PLACE = 101906032112547
 local AUTOSAVE_SKIP = {
+    MenuKeybind = true,
     terra_autofarm = true, -- master switch: use "Resume Autofarm After Rejoin" instead
     terra_shop_depth_hud = true,
     terra_shop_hud_alerts = true,
@@ -23840,53 +23843,84 @@ local AUTOSAVE_SKIP = {
     klze_farm_player_depth_m = true,
 }
 
-function S.autosaveCapture()
-    local payload = S.configCapture()
-    payload.savedAt = nil
-    for name in pairs(payload.flags) do
-        if AUTOSAVE_SKIP[name] or name:find("^terra_shop_watch_") then
-            payload.flags[name] = nil
+local function sigValue(v)
+    if type(v) == "table" then
+        local keys = {}
+        for k, val in pairs(v) do
+            keys[#keys + 1] = tostring(k) .. ":" .. tostring(val)
+        end
+        table.sort(keys)
+        return "{" .. table.concat(keys, ",") .. "}"
+    end
+    return tostring(v)
+end
+
+-- Cheap fingerprint of every saved option, so the file is only rewritten on change.
+function S.autosaveSignature()
+    local lib = S._klzeLibrary
+    if not lib then
+        return nil
+    end
+    local parts = {}
+    for _, bucket in ipairs({ lib.Toggles or {}, lib.Options or {} }) do
+        for idx, obj in pairs(bucket) do
+            if type(idx) == "string" and not AUTOSAVE_SKIP[idx] and not idx:find("^terra_shop_watch_") then
+                parts[#parts + 1] = idx .. "=" .. sigValue(type(obj) == "table" and obj.Value or nil)
+            end
         end
     end
-    return payload
+    table.sort(parts)
+    return table.concat(parts, "|")
 end
 
 function S.autosaveWrite()
-    if not S._autosaveReady or not S.configHasFileApi() then
+    local sm = S._klzeSave
+    if not S._autosaveReady or not sm or type(sm.Save) ~= "function" then
         return false
     end
-    if not Rayfield or not Rayfield.Flags or not next(Rayfield.Flags) then
+    local sig = S.autosaveSignature()
+    if not sig or sig == S._autosaveLast then
         return false
     end
-    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, S.autosaveCapture())
-    if not ok or encoded == S._autosaveLast then
-        return false
-    end
-    S.configEnsureFolder()
-    if pcall(writefile, S.configGetPath(AUTOSAVE_NAME), encoded) then
-        S._autosaveLast = encoded
+    local ok, saved, err = pcall(sm.Save, sm, AUTOSAVE_NAME)
+    if ok and saved ~= false then
+        S._autosaveLast = sig
         return true
     end
+    S.hubLog("Autosave failed: " .. tostring(ok and err or saved))
     return false
 end
 
 function S.autosaveLoad()
-    if not S.configHasFileApi() then
-        return false, "no file api"
+    local sm = S._klzeSave
+    if not sm or type(sm.Load) ~= "function" then
+        return false, "SaveManager missing"
     end
-    local path = S.configGetPath(AUTOSAVE_NAME)
-    if typeof(isfile) == "function" and not isfile(path) then
-        return false, "no autosave yet"
+    local ok, loaded, err = pcall(sm.Load, sm, AUTOSAVE_NAME)
+    if not ok then
+        return false, tostring(loaded)
     end
-    local readOk, raw = pcall(readfile, path)
-    if not readOk then
-        return false, tostring(raw)
+    if loaded == false then
+        return false, tostring(err)
     end
-    local decodeOk, payload = pcall(HttpService.JSONDecode, HttpService, raw)
-    if not decodeOk then
-        return false, "invalid autosave"
+    return true
+end
+
+-- After a restore, make sure the gear/chest state really matches the widgets.
+function S.autosaveReconcile()
+    local lib = S._klzeLibrary
+    if not lib then
+        return
     end
-    return S.configApply(payload)
+    local toggles, options = lib.Toggles or {}, lib.Options or {}
+    local equip = toggles.terra_af_equip_best
+    if equip and equip.Value == true and not Autofarm.autoEquipBest then
+        S.setAutofarmEquipBest(true)
+    end
+    local setOpt = options.terra_gear_prefer_set
+    if setOpt and type(setOpt.Value) == "string" and GEAR_SETS[setOpt.Value] then
+        GearEquip.preferSet = setOpt.Value
+    end
 end
 
 function S.autosaveStart()
@@ -23895,21 +23929,31 @@ function S.autosaveStart()
     end
     S._autosaveStarted = true
     task.spawn(function()
-        task.wait(1)
+        task.wait(1.5)
         local ok, err = S.autosaveLoad()
         if ok then
             S.notify("Config", "Settings restored from autosave", 4)
         else
             S.hubLog("Autosave not loaded: " .. tostring(err))
         end
-        task.wait(4) -- let restored callbacks settle before the first write
+        task.wait(4) -- SaveManager applies options on separate threads; let callbacks settle
+        S.safe("autosaveReconcile", S.autosaveReconcile)
+        S._autosaveLast = S.autosaveSignature()
         S._autosaveReady = true
+        if not ok and tostring(err):find("invalid file", 1, true) then
+            S._autosaveLast = nil
+            S.safe("autosave", S.autosaveWrite) -- first run only: create the file
+        end
 
-        local resume = Rayfield and Rayfield.Flags and Rayfield.Flags.terra_resume_autofarm
-        if ok and resume and resume.CurrentValue == true and game.PlaceId ~= AUTOSAVE_LOBBY_PLACE then
+        local lib = S._klzeLibrary
+        local resume = lib and lib.Toggles and lib.Toggles.terra_resume_autofarm
+        local farm = lib and lib.Toggles and lib.Toggles.terra_autofarm
+        if ok and resume and resume.Value == true and farm and game.PlaceId ~= AUTOSAVE_LOBBY_PLACE then
             task.wait(2)
             S.notify("Autofarm", "Resuming after rejoin", 4)
-            S.configApplyFlagValue("terra_autofarm", true)
+            pcall(function()
+                farm:SetValue(true)
+            end)
         end
 
         while S._klzeLibrary do
@@ -25604,10 +25648,21 @@ function S.buildAutofarmTab(Window)
                     GearEquip.enabled = false
                     GearEquip.categories = wasCategories
                 end
+                local held = S.getEquippedTool()
+                local bestPick = S.findBestPickaxe()
+                local bestSword = S.findBestSwordTool()
                 S.notify(
                     "Equip Best",
-                    ("Armor carried: %d, newly worn: %d (set: %s)"):format(found, worn, GearEquip.preferSet),
-                    6
+                    ("Armor carried: %d, worn now: %d | set: %s | auto: %s | held: %s | best pick: %s | best sword: %s"):format(
+                        found,
+                        worn,
+                        GearEquip.preferSet,
+                        tostring(Autofarm.autoEquipBest == true),
+                        held and held.Name or "-",
+                        bestPick and bestPick.Name or "-",
+                        bestSword and bestSword.Name or "-"
+                    ),
+                    10
                 )
             end)
         end,
