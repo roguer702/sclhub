@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.41",
+    version = "1.1.43",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -126,6 +126,7 @@ local Config = {
 }
 
 local Loot = {
+    storeMove = true, -- walk next to an item (and back) when CarryInventoryService:Pickup needs it
     enabled = false,
     range = 2000,
     pickupRange = 40,
@@ -7230,13 +7231,15 @@ end
 -- The game now STORES world items with CarryInventoryService:Pickup(item) (the
 -- "Pickup"/"Store" key), not with InteractionService:Interact. Same call the
 -- game's own DragController:PickUpTarget makes, with the same exclusions.
-function S.storeWorldItem(item)
+function S.storeWorldItem(item, allowMove)
     local svc = Services.CarryInventoryService
+    S._lastStore = { ok = false, why = "no service" }
     if not svc or not item or not item.Parent then
         return false
     end
     local itemsFolder = Workspace:FindFirstChild("Items")
     if not itemsFolder or not item:IsDescendantOf(itemsFolder) then
+        S._lastStore.why = "not in Workspace.Items"
         return false
     end
     local top = item
@@ -7248,14 +7251,73 @@ function S.storeWorldItem(item)
         or top:GetAttribute("AdventureQuestProtected") == true
         or top:GetAttribute("CraftedPlaceable") == true
         or CollectionService:HasTag(top, "ShopItem") then
+        S._lastStore.why = "excluded item"
         return false
+    end
+
+    local function gone()
+        return (not top.Parent) or not top:IsDescendantOf(itemsFolder)
+    end
+
+    -- The server only accepts a Pickup from a nearby character. The old "bring the item
+    -- to the player" trick only moves it on OUR client, so far items were silently
+    -- refused. Step next to the item for the call, then go back.
+    local root = S.getRoot()
+    local pos = S.getItemPosition(top)
+    local origin
+    if root and typeof(pos) == "Vector3" then
+        local dist = (root.Position - pos).Magnitude
+        S._lastStore.dist = math.floor(dist)
+        if dist > 9 then
+            if allowMove == false or dist > 400 or not S.isSaneWorldPos(pos) or Autofarm._storeMoving then
+                S._lastStore.why = "too far (" .. math.floor(dist) .. " studs)"
+                return false
+            end
+            origin = root.CFrame
+            Autofarm._storeMoving = true
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
+            task.wait(0.15)
+        end
+    end
+
+    local function finish(result, why)
+        if origin then
+            local r = S.getRoot()
+            if r then
+                r.AssemblyLinearVelocity = Vector3.zero
+                r.CFrame = origin
+            end
+            Autofarm._storeMoving = false
+        end
+        S._lastStore.ok = result
+        S._lastStore.why = why
+        return result
     end
 
     pcall(S.setDragTarget, top) -- the game pickups what DragController targets
     local ok, success = S.callService(svc, "Pickup", top)
-    task.wait(0.06)
-    local gone = (not top.Parent) or not top:IsDescendantOf(itemsFolder)
-    return gone or (ok and success == true)
+    task.wait(0.08)
+    if gone() or (ok and success == true) then
+        return finish(true, "pickup")
+    end
+
+    -- Fallback: lock the item through DragService first (what holding Drag does),
+    -- then Pickup, then release.
+    local drag = Services.DragService
+    if drag then
+        S.callService(drag, "Request", top)
+        task.wait(0.1)
+        ok, success = S.callService(svc, "Pickup", top)
+        task.wait(0.08)
+        pcall(function()
+            S.callService(drag, "Cancel", true)
+        end)
+        if gone() or (ok and success == true) then
+            return finish(true, "drag+pickup")
+        end
+    end
+    return finish(false, "server refused (" .. tostring(ok) .. "/" .. tostring(success) .. ")")
 end
 
 -- Gear, gems, corpses and scrap are always stored (the game's ShouldStore).
@@ -7276,8 +7338,9 @@ function S.sackPickupVerified(item)
     end
     local hasStore = Services.CarryInventoryService ~= nil
     -- Store-first for gear/gems, and for everything once the old sack path keeps failing.
+    local allowMove = Loot.storeMove == true and not Autofarm.miningBusy and S.getGearItemCategory(item) ~= "Armor"
     if hasStore and (os.clock() < (S._storeFirstUntil or 0) or S.shouldStoreItem(item)) then
-        if S.storeWorldItem(item) then
+        if S.storeWorldItem(item, allowMove) then
             return true
         end
     end
@@ -7290,7 +7353,7 @@ function S.sackPickupVerified(item)
         if S._sackFailStreak >= 3 then
             S._storeFirstUntil = os.clock() + 120
         end
-        if S.storeWorldItem(item) then
+        if S.storeWorldItem(item, allowMove) then
             return true
         end
     end
@@ -12867,10 +12930,30 @@ function S.equipWorldGearItem(item)
 
     local ok = false
     local stored = false
-    -- Sword / pickaxe / armor are STORED into the carry inventory first, then the
-    -- owned passes wear the armor or swap to the better tool.
-    if Services.CarryInventoryService then
-        stored = S.storeWorldItem(item)
+
+    -- 1) Original path: InteractionService:Interact. This is what wore armor even from
+    --    far away, so it stays FIRST and unchanged (no walking, no pickup).
+    if Services.InteractionService then
+        ok = pcall(function()
+            Services.InteractionService:Interact(item)
+        end) or ok
+        task.wait(0.08)
+        ok = pcall(function()
+            Services.InteractionService:Interact(item)
+        end) or ok
+    end
+
+    if category ~= "Armor" and item:IsA("Tool") and Services.ToolService then
+        S.callEquipTool(item)
+        ok = true
+    end
+
+    -- 2) Fallback only when the item is STILL lying there: Tool items (sword/pickaxe)
+    --    have no Interact action in the game UI, they go in through Pickup.
+    --    Armor never walks (allowMove=false) so its behavior stays as before.
+    task.wait(0.12)
+    if Services.CarryInventoryService and item.Parent and itemsFolder and item:IsDescendantOf(itemsFolder) then
+        stored = S.storeWorldItem(item, category ~= "Armor")
         if stored then
             ok = true
             task.wait(0.25)
@@ -12882,21 +12965,6 @@ function S.equipWorldGearItem(item)
                 end
             end)
         end
-    end
-
-    if not stored and Services.InteractionService then
-        ok = pcall(function()
-            Services.InteractionService:Interact(item)
-        end) or ok
-        task.wait(0.08)
-        ok = pcall(function()
-            Services.InteractionService:Interact(item)
-        end) or ok
-    end
-
-    if not stored and category ~= "Armor" and item:IsA("Tool") and Services.ToolService then
-        S.callEquipTool(item)
-        ok = true
     end
 
     -- Confirm armor actually wore (item left world OR accessory appeared).
@@ -12935,6 +13003,33 @@ end
 -- Armor you already CARRY (Tool with an ArmorType attribute): hold it, then
 -- InteractionService:EquipHeldArmor(tool). The old pass only handled armor
 -- lying in the world, so owned Kings/Phoenix pieces were never worn.
+function S.diagnoseWorldGear()
+    local count, nearest, nearestDist = 0, nil, math.huge
+    local root = S.getRoot()
+    pcall(function()
+        S.forEachWorldLootItem(function(item)
+            local category = item and item.Parent and S.getGearItemCategory(item)
+            if category then
+                count += 1
+                local pos = S.getItemPosition(item)
+                if pos and root then
+                    local d = (root.Position - pos).Magnitude
+                    if d < nearestDist then
+                        nearest, nearestDist = item.Name .. "[" .. category .. "]", d
+                    end
+                end
+            end
+        end)
+    end)
+    local last = S._lastStore
+    return ("CarryInv:%s | world gear:%d%s | last store: %s"):format(
+        Services.CarryInventoryService and "yes" or "NO",
+        count,
+        nearest and (" nearest " .. nearest .. " @" .. math.floor(nearestDist)) or "",
+        last and ((last.ok and "ok " or "FAIL ") .. tostring(last.why) .. (last.dist and (" d=" .. last.dist) or "")) or "none"
+    )
+end
+
 function S.runOwnedArmorPass(force)
     if GearEquip.ownedBusy or not S.gearCategoryEnabled("Armor") then
         return 0, 0
@@ -23316,7 +23411,7 @@ local OPTIONAL_SERVICES = {
     "PlayerService", "QuestService", "DrillService", "TeleportManagerService", "ClassService",
     "SpectateService", "CutSceneService", "DragService", "BadgeAwardingService",
     "AdminCommandService", "ArmoryChestService", "StationService", "ArmorSaleStandService",
-    "CarryInventoryService",
+    "CarryInventoryService", "DragService",
 }
 
 function S.bindServices()
@@ -25896,6 +25991,11 @@ function S.buildAutofarmTab(Window)
                     GearEquip.enabled = true
                 end
                 GearEquip.ownedBusy = false
+                -- Run the real pass too (world gear -> store -> wear/hold), not just the carried armor.
+                GearEquip.busy = false
+                GearEquip.triedAt = {}
+                GearEquip.slotBest = {}
+                pcall(S.runAutoEquipBestPass)
                 local worn, found = S.runOwnedArmorPass(true)
                 if not wasEnabled then
                     GearEquip.enabled = false
@@ -25906,7 +26006,7 @@ function S.buildAutofarmTab(Window)
                 local bestSword = S.findBestSwordTool()
                 S.notify(
                     "Equip Best",
-                    ("Armor carried: %d, worn now: %d | set: %s | auto: %s | held: %s | best pick: %s | best sword: %s"):format(
+                    (S.diagnoseWorldGear() .. " | Armor carried: %d, worn now: %d | set: %s | auto: %s | held: %s | best pick: %s | best sword: %s"):format(
                         found,
                         worn,
                         GearEquip.preferSet,
@@ -25922,6 +26022,15 @@ function S.buildAutofarmTab(Window)
     })
 
     FarmTab:CreateSection("Drops")
+
+    FarmTab:CreateToggle({
+        Name = "Loot: Step to Item When Storing",
+        CurrentValue = Loot.storeMove == true,
+        Flag = "terra_loot_store_move",
+        Callback = function(value)
+            Loot.storeMove = value == true
+        end,
+    })
 
     FarmTab:CreateSlider({
         Name = "Dump At (items)",
