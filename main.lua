@@ -34,7 +34,7 @@ local KLZE = {
     game = "Drill to Earth's Core",
     discord = "https://discord.gg/wQRybxxHdX",
     site = "https://klze-hub.pages.dev",
-    version = "1.1.40",
+    version = "1.1.41",
     obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 
@@ -7119,8 +7119,7 @@ function S.findBestPickaxe()
         if not S.isPickaxeTool(tool) and not S.isPickaxeWorldItem(tool) then
             return
         end
-        local rank = S.tierFromKeys(S.normalizeGearToken(tool.Name), PICKAXE_TIER_KEYS)
-            + S.gearSetBonus(tool.Name)
+        local rank = S.pickaxeScore(tool)
         if rank > bestRank then
             bestRank = rank
             bestTool = tool
@@ -7151,6 +7150,15 @@ function S.ensurePickaxe(timeout)
 
     local equipped = S.getEquippedTool()
     if equipped and S.isPickaxeTool(equipped) then
+        -- Auto Equip Best: any pickaxe in hand used to count as "done", so a better
+        -- one in the bag was never picked. Swap up when the bag has a better one.
+        if GearEquip.enabled and S.gearCategoryEnabled("Pickaxe") then
+            local best = S.findBestPickaxe()
+            if best and best ~= equipped and best.Parent and S.pickaxeScore(best) > S.pickaxeScore(equipped) then
+                S.callEquipTool(best)
+                task.wait(0.12)
+            end
+        end
         return true
     end
 
@@ -12989,11 +12997,15 @@ end
 -- and a better one of the same kind is in your bag (set preference included),
 -- swap to it. With nothing held and autofarm idle, hold the best pickaxe.
 function S.pickaxeScore(tool)
-    return S.tierFromKeys(S.normalizeGearToken(tool.Name), PICKAXE_TIER_KEYS) + S.gearSetBonus(tool.Name)
+    local rank = S.tierFromKeys(S.normalizeGearToken(tool.Name), PICKAXE_TIER_KEYS) + S.gearSetBonus(tool.Name)
+    return rank * 100000 + (tonumber(S.getToolDamage(tool)) or 0)
 end
 
+-- Tier decides (the damage attribute can be missing/0, which made every sword tie
+-- and the FIRST one in the bag win); damage only breaks ties inside a tier.
 function S.swordScore(tool)
-    return S.getToolDamageScore(tool) + S.gearSetBonus(tool.Name) * 100000
+    local rank = S.tierFromKeys(S.normalizeGearToken(tool.Name), SWORD_TIER_KEYS) + S.gearSetBonus(tool.Name)
+    return rank * 100000 + (tonumber(S.getToolDamageScore(tool)) or 0)
 end
 
 function S.runOwnedToolPass(force)
@@ -13007,7 +13019,7 @@ function S.runOwnedToolPass(force)
         if best and best ~= held and S.pickaxeScore(best) > S.pickaxeScore(held) then
             target = best
         end
-    elseif held and S.isSwordTool(held) and S.gearCategoryEnabled("Sword") then
+    elseif held and S.isSwordTool(held) and S.gearCategoryEnabled("Sword") and not Autofarm.miningBusy then
         local best = S.findBestSwordTool()
         if best and best ~= held and S.swordScore(best) > S.swordScore(held) then
             target = best
@@ -13129,7 +13141,18 @@ function S.setAutoEquipBestGear(enabled)
     S.rememberWornArmor()
 
     local lastTick = 0
+    local lastToolTick = 0
     State.connections.autoEquipBestGear = RunService.Heartbeat:Connect(function()
+        if GearEquip.enabled and Autofarm.miningBusy and not GearEquip.busy then
+            -- Mining owns the hotbar: only upgrade to a better PICKAXE, at most every 4s.
+            if tick() - lastToolTick >= 4 then
+                lastToolTick = tick()
+                task.spawn(function()
+                    S.safe("equipPickaxeUpgrade", S.runOwnedToolPass, false)
+                end)
+            end
+            return
+        end
         if not GearEquip.enabled or GearEquip.busy or Autofarm.miningBusy then
             return
         end
@@ -18655,7 +18678,7 @@ function S.findBestSwordTool()
     for _, box in ipairs(boxes) do
         for _, child in ipairs(box:GetChildren()) do
             if child:IsA("Tool") and S.isSwordTool(child) then
-                local score = S.getToolDamageScore(child) + S.gearSetBonus(child.Name) * 100000
+                local score = S.swordScore(child)
                 if score > bestScore then
                     bestScore = score
                     best = child
