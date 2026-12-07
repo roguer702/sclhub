@@ -32,7 +32,7 @@ placeId = 74507545904779,
 game = "Drill to Earth's Core",
 discord = "https://discord.gg/wQRybxxHdX",
 site = "https://klze-hub.pages.dev",
-version = "1.1.43",
+version = "1.1.45",
 obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 local Players = game:GetService("Players")
@@ -5873,16 +5873,21 @@ return DepthScaleModule ~= false and DepthScaleModule or nil
 end
 local EXCLUDED_ITEMS = { Money_Sack = true, SoulOrb = true }
 function S.resolveWorldItem(instance)
-local current = instance
-local itemsFolder = Workspace:FindFirstChild("Items")
-if not itemsFolder then
+if not instance then
 return nil
 end
+local current = instance
+local itemsFolder = Workspace:FindFirstChild("Items")
+if itemsFolder then
 while current and current ~= itemsFolder do
 if current.Parent == itemsFolder then
 return current
 end
 current = current.Parent
+end
+end
+if instance.Parent and (instance:IsA("BasePart") or instance:IsA("Model")) then
+return instance
 end
 return nil
 end
@@ -6057,7 +6062,7 @@ function S.isMoneyLootCandidate(item)
 if not item or not item.Parent then
 return false
 end
-if not item:IsDescendantOf(Workspace.Items) then
+if not item:IsDescendantOf(Workspace.Items) and not CollectionService:HasTag(item, "DungeonLootHighlightTarget") then
 return false
 end
 if S.isHardExcluded(item) then
@@ -6108,7 +6113,7 @@ function S.isLootCandidate(item)
 if not item or not item.Parent then
 return false
 end
-if not item:IsDescendantOf(Workspace.Items) then
+if not item:IsDescendantOf(Workspace.Items) and not CollectionService:HasTag(item, "DungeonLootHighlightTarget") then
 return false
 end
 if S.isHardExcluded(item) then
@@ -6502,13 +6507,17 @@ if not svc or not item or not item.Parent then
 return false
 end
 local itemsFolder = Workspace:FindFirstChild("Items")
-if not itemsFolder or not item:IsDescendantOf(itemsFolder) then
+local underItems = itemsFolder and item:IsDescendantOf(itemsFolder)
+local dungeonTagged = CollectionService:HasTag(item, "DungeonLootHighlightTarget")
+if not underItems and not dungeonTagged then
 S._lastStore.why = "not in Workspace.Items"
 return false
 end
 local top = item
+if underItems then
 while top.Parent and top.Parent ~= itemsFolder do
 top = top.Parent
+end
 end
 if top.Name == "Money_Sack" or top.Name == "SoulOrb"
 or top:GetAttribute("DeathChest") == true
@@ -11487,7 +11496,8 @@ return false
 end
 local itemName = item.Name
 local itemsFolder = Workspace:FindFirstChild("Items")
-local stillWorld = itemsFolder and item:IsDescendantOf(itemsFolder)
+local dungeonTagged = CollectionService:HasTag(item, "DungeonLootHighlightTarget")
+local existedBefore = item.Parent ~= nil
 local root = S.getRoot()
 local pos = S.getItemPosition(item)
 if root and pos then
@@ -11519,7 +11529,7 @@ S.callEquipTool(item)
 ok = true
 end
 task.wait(0.12)
-if Services.CarryInventoryService and item.Parent and itemsFolder and item:IsDescendantOf(itemsFolder) then
+if Services.CarryInventoryService and item.Parent and ((itemsFolder and item:IsDescendantOf(itemsFolder)) or dungeonTagged) then
 stored = S.storeWorldItem(item, category ~= "Armor")
 if stored then
 ok = true
@@ -11536,7 +11546,7 @@ end
 if category == "Armor" then
 task.wait(0.12)
 local wore = false
-if stillWorld and (not item.Parent or not itemsFolder or not item:IsDescendantOf(itemsFolder)) then
+if existedBefore and (not item.Parent or not item:IsDescendantOf(Workspace)) then
 wore = true
 end
 local piece = S.getEquippedArmorPiece(slot)
@@ -11564,8 +11574,16 @@ return ok
 end
 function S.diagnoseWorldGear()
 local count, nearest, nearestDist = 0, nil, math.huge
+local dungeonTagged, dungeonGear = 0, 0
 local root = S.getRoot()
 pcall(function()
+for _, tagged in ipairs(CollectionService:GetTagged("DungeonLootHighlightTarget")) do
+dungeonTagged += 1
+local resolved = S.resolveWorldItem(tagged)
+if resolved and S.getGearItemCategory(resolved) then
+dungeonGear += 1
+end
+end
 S.forEachWorldLootItem(function(item)
 local category = item and item.Parent and S.getGearItemCategory(item)
 if category then
@@ -11581,10 +11599,12 @@ end
 end)
 end)
 local last = S._lastStore
-return ("CarryInv:%s | world gear:%d%s | last store: %s"):format(
+return ("CarryInv:%s | world gear:%d%s | dungeon tagged:%d (gear:%d) | last store: %s"):format(
 Services.CarryInventoryService and "yes" or "NO",
 count,
 nearest and (" nearest " .. nearest .. " @" .. math.floor(nearestDist)) or "",
+dungeonTagged,
+dungeonGear,
 last and ((last.ok and "ok " or "FAIL ") .. tostring(last.why) .. (last.dist and (" d=" .. last.dist) or "")) or "none"
 )
 end
