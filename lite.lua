@@ -32,7 +32,7 @@ placeId = 74507545904779,
 game = "Drill to Earth's Core",
 discord = "https://discord.gg/wQRybxxHdX",
 site = "https://klze-hub.pages.dev",
-version = "1.1.48",
+version = "1.1.49",
 obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 local Players = game:GetService("Players")
@@ -11517,6 +11517,7 @@ local itemName = item.Name
 local itemsFolder = Workspace:FindFirstChild("Items")
 local dungeonTagged = CollectionService:HasTag(item, "DungeonLootHighlightTarget")
 local existedBefore = item.Parent ~= nil
+local coreRunActive = type(CoreFarm) == "table" and (CoreFarm.openAll == true or CoreFarm._ownedRun == true)
 local root = S.getRoot()
 local pos = S.getItemPosition(item)
 if root and pos then
@@ -11524,7 +11525,13 @@ local dist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(pos
 if dist > GEAR_EQUIP_MAX_STUDS then
 return false
 end
-if dist > 12 then
+-- Armor goes through Interact, which (per testing) works even from far
+-- away, so visually floating the item next to the player is harmless there.
+-- Tools (Sword/Pickaxe) go through CarryInventoryService:Pickup, which
+-- needs the CHARACTER to actually be near the item server-side; moving the
+-- item's own CFrame instead just made storeWorldItem's distance check think
+-- it was already close and skip the real walk, so Pickup kept failing.
+if dist > 12 and category == "Armor" then
 S.bringItemToPlayer(item)
 task.wait(0.05)
 end
@@ -11549,7 +11556,7 @@ ok = true
 end
 task.wait(0.12)
 if Services.CarryInventoryService and item.Parent and ((itemsFolder and item:IsDescendantOf(itemsFolder)) or dungeonTagged) then
-stored = S.storeWorldItem(item, category ~= "Armor")
+stored = S.storeWorldItem(item, category ~= "Armor" and not coreRunActive)
 if stored then
 ok = true
 task.wait(0.25)
