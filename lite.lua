@@ -1,8 +1,3 @@
---[[
-    Scarlett's Dev — Drill to Earth's Core (place 74507545904779)
-    v1.9 — TERRA farm/loot/esp/combat/drill on Scarlett's Dev Obsidian UI.
-    Shop watch and the old depth overlay are not included.
-]]
 if typeof(getgenv) == "function" then
 getgenv().KLZE_UI_NO_PREVIEW = true
 pcall(function()
