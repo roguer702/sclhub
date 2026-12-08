@@ -32,7 +32,7 @@ placeId = 74507545904779,
 game = "Drill to Earth's Core",
 discord = "https://discord.gg/wQRybxxHdX",
 site = "https://klze-hub.pages.dev",
-version = "1.1.45",
+version = "1.1.47",
 obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 local Players = game:GetService("Players")
@@ -250,6 +250,8 @@ lastPassAt = 0,
 slotBest = {},
 triedAt = {},
 preferSet = "Best (auto)",
+dropWorse = false, -- drop pickaxes/swords worse than the one currently equipped
+_dropAt = 0,
 }
 local GEAR_SETS = {
 ["King Set"] = { keys = { "excalibur", "kingslayer", "kings", "king" }, exclude = { "goblin" } },
@@ -11696,6 +11698,57 @@ return 1
 end
 return 0
 end
+-- ToolService:Drop() has no arguments: it drops whatever tool you currently
+-- have EQUIPPED. So dropping a specific tool means: equip it, drop it, then
+-- re-equip the best one. Only ever compares within the SAME kind (pickaxe vs
+-- pickaxe, sword vs sword) and never touches the current best, so a rare item
+-- like Excalibur (always the highest score) can never be among the "worse" set.
+function S.dropWorseOwnedTools()
+local svc = Services.ToolService
+if not svc or type(svc.Drop) ~= "function" or Combat.busy then
+return 0
+end
+local dropped = 0
+local heldBefore = S.getEquippedTool()
+
+local function sweep(isKind, scoreFn, best)
+if not best then
+return
+end
+for _, container in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+if container then
+for _, child in ipairs(container:GetChildren()) do
+if child.Parent and child:IsA("Tool") and child ~= best and isKind(child) and scoreFn(child) < scoreFn(best) then
+S.callEquipTool(child)
+task.wait(0.15)
+local ok = S.callService(svc, "Drop")
+task.wait(0.15)
+if ok then
+dropped += 1
+end
+end
+end
+end
+end
+end
+
+if S.gearCategoryEnabled("Pickaxe") then
+sweep(S.isPickaxeTool, S.pickaxeScore, S.findBestPickaxe())
+end
+if S.gearCategoryEnabled("Sword") then
+sweep(S.isSwordTool, S.swordScore, S.findBestSwordTool())
+end
+
+if dropped > 0 then
+if heldBefore and heldBefore.Parent then
+S.callEquipTool(heldBefore)
+else
+S.runOwnedToolPass(true)
+end
+end
+return dropped
+end
+
 function S.runAutoEquipBestPass()
 if not GearEquip.enabled or GearEquip.busy then
 return 0
@@ -11792,6 +11845,15 @@ end
 S.rememberWornArmor()
 local lastTick = 0
 local lastToolTick = 0
+local function maybeDropWorse()
+if not GearEquip.dropWorse or Combat.busy or tick() - (GearEquip._dropAt or 0) < 20 then
+return
+end
+GearEquip._dropAt = tick()
+task.spawn(function()
+S.safe("dropWorseTools", S.dropWorseOwnedTools)
+end)
+end
 State.connections.autoEquipBestGear = RunService.Heartbeat:Connect(function()
 if GearEquip.enabled and Autofarm.miningBusy and not GearEquip.busy then
 if tick() - lastToolTick >= 4 then
@@ -11805,6 +11867,7 @@ end
 if not GearEquip.enabled or GearEquip.busy or Autofarm.miningBusy then
 return
 end
+maybeDropWorse()
 local gap = (Autofarm.enabled and Autofarm.autoEquipBest) and 0.4 or 2
 if tick() - lastTick < gap then
 return
@@ -22009,6 +22072,7 @@ joinDungeon = false,
 joinMines = false,
 chestTypes = coreChestDefaults,
 laps = 0,
+saveMethod = "church", -- "church" (stay in run) or "lobby" (old TeleportToLobby behaviour)
 }
 function S.coreTeleportService()
 local knit = S.getKnit()
@@ -22563,23 +22627,100 @@ S.setAutofarm(false, { skipReturn = true })
 S.coreReturnLobby(before)
 end)
 end
+-- Picks which items fill the SaveGear slots: keep-list / rare names first
+-- (Excalibur, Kings, Phoenix...), then whatever has the highest Count, up to
+-- the server's Limit. Relic items (shown "Auto-saved" in the game's own UI)
+-- are NOT included here - the game keeps those regardless of selection.
+function S.buildSaveGearSelection(choices)
+    local selection, used = {}, 0
+    local limit = tonumber(choices and choices.Limit) or 9
+    local items = (choices and choices.Items) or {}
+
+    local scored = {}
+    for _, item in ipairs(items) do
+        local count = tonumber(item.Count) or 0
+        if count > 0 and item.Id ~= nil then
+            local rare = S.isRareName(item.Name) or S.isSellKept({ Name = item.Name })
+            scored[#scored + 1] = { item = item, rare = rare, count = count }
+        end
+    end
+    table.sort(scored, function(a, b)
+        if a.rare ~= b.rare then
+            return a.rare
+        end
+        return a.count > b.count
+    end)
+
+    for _, entry in ipairs(scored) do
+        if used >= limit then
+            break
+        end
+        local take = math.min(entry.count, limit - used)
+        selection[entry.item.Id] = take
+        used += take
+    end
+    return selection
+end
+
+-- Saves progress/gear without leaving the run (what walking to the in-game
+-- Church and using "Save Gear" does), instead of a full TeleportToLobby.
+-- PlayerService:SaveGear() takes no location argument in the game's own UI
+-- code, so this is tried from wherever Core Run currently stands; if the
+-- server rejects it for being away from a Church, this falls back to the
+-- old full lobby teleport.
+function S.coreSaveAtChurch()
+    local svc = Services.PlayerService
+    if not svc or type(svc.GetSaveGearChoices) ~= "function" or type(svc.SaveGear) ~= "function" then
+        return false, "PlayerService not ready"
+    end
+    local okChoices, choices = S.callService(svc, "GetSaveGearChoices")
+    if not okChoices then
+        return false, "GetSaveGearChoices failed: " .. tostring(choices)
+    end
+    local selection = S.buildSaveGearSelection(choices)
+    local okSave, success = S.callService(svc, "SaveGear", selection)
+    if not okSave then
+        return false, "SaveGear failed: " .. tostring(success)
+    end
+    if success ~= true then
+        return false, "SaveGear rejected"
+    end
+    return true
+end
+
 function S.coreReturnLobby(before)
-local earned = tonumber(LocalPlayer:GetAttribute("CoresEarned")) or 0
-local after = tonumber(LocalPlayer:GetAttribute("Cores")) or 0
-local gained = after - (tonumber(before) or after)
-if gained > 0 then
-S.notify("Core", "Account +" .. gained .. " cores. Leaving.", 5)
-elseif earned > 0 then
-S.notify("Core", earned .. " cores this run. Leaving so they save.", 5)
-else
-S.notify("Core", "No cores this run. Leaving.", 4)
-end
-local svc = S.coreTeleportService()
-if svc and type(svc.TeleportToLobby) == "function" then
-pcall(function()
-S.coreAwait(svc:TeleportToLobby(true))
-end)
-end
+    local earned = tonumber(LocalPlayer:GetAttribute("CoresEarned")) or 0
+    local after = tonumber(LocalPlayer:GetAttribute("Cores")) or 0
+    local gained = after - (tonumber(before) or after)
+
+    if CoreFarm.saveMethod ~= "lobby" then
+        local ok, err = S.coreSaveAtChurch()
+        if ok then
+            if gained > 0 then
+                S.notify("Core", "Account +" .. gained .. " cores. Saved at Church.", 5)
+            elseif earned > 0 then
+                S.notify("Core", earned .. " cores this run. Saved at Church.", 5)
+            else
+                S.notify("Core", "No cores this run. Saved at Church.", 4)
+            end
+            return
+        end
+        S.notify("Core", "Save at Church failed (" .. tostring(err) .. "), returning to lobby instead", 6)
+    end
+
+    if gained > 0 then
+        S.notify("Core", "Account +" .. gained .. " cores. Leaving.", 5)
+    elseif earned > 0 then
+        S.notify("Core", earned .. " cores this run. Leaving so they save.", 5)
+    else
+        S.notify("Core", "No cores this run. Leaving.", 4)
+    end
+    local svc = S.coreTeleportService()
+    if svc and type(svc.TeleportToLobby) == "function" then
+        pcall(function()
+            S.coreAwait(svc:TeleportToLobby(true))
+        end)
+    end
 end
 function S.buildLobbyTab(Window)
 local tab = Window:CreateTab("Lobby")
@@ -22665,6 +22806,20 @@ Content = "Stock comes from the server. Menu can stay closed. Auto buy takes 10 
 end
 function S.buildCoreTab(Window)
 local tab = Window:CreateTab("Core")
+tab:CreateSection("Finish Run")
+tab:CreateDropdown({
+Name = "After Laps: Save Via",
+Options = { "Save at Church (stay in run)", "Return to Lobby (old)" },
+CurrentOption = { CoreFarm.saveMethod == "lobby" and "Return to Lobby (old)" or "Save at Church (stay in run)" },
+MultipleOptions = false,
+Flag = "dtec_core_save_method",
+Callback = function(option)
+local choice = S.resolveDropdownChoice(option)
+CoreFarm.saveMethod = (choice == "Return to Lobby (old)") and "lobby" or "church"
+S.coreSaveQueue()
+end,
+})
+
 tab:CreateSection("Chests")
 tab:CreateToggle({
 Name = "Open all chests",
@@ -22995,6 +23150,23 @@ GearEquip.preferSet = choice
 GearEquip.slotBest = {}
 GearEquip.triedAt = {}
 S.notify("Equip Best", "Set preference: " .. choice, 4)
+end,
+})
+FarmTab:CreateToggle({
+Name = "Drop Worse Pickaxes/Swords",
+CurrentValue = GearEquip.dropWorse == true,
+Flag = "terra_gear_drop_worse",
+Callback = function(value)
+GearEquip.dropWorse = value == true
+end,
+})
+FarmTab:CreateButton({
+Name = "Drop Worse Now",
+Callback = function()
+S.safe("dropWorseNow", function()
+local n = S.dropWorseOwnedTools()
+S.notify("Equip Best", n > 0 and ("Dropped " .. n .. " worse tool(s)") or "Nothing worse to drop", 5)
+end)
 end,
 })
 FarmTab:CreateButton({
