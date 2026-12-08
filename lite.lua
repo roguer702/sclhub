@@ -32,7 +32,7 @@ placeId = 74507545904779,
 game = "Drill to Earth's Core",
 discord = "https://discord.gg/wQRybxxHdX",
 site = "https://klze-hub.pages.dev",
-version = "1.1.49",
+version = "1.1.50",
 obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 local Players = game:GetService("Players")
@@ -11517,7 +11517,6 @@ local itemName = item.Name
 local itemsFolder = Workspace:FindFirstChild("Items")
 local dungeonTagged = CollectionService:HasTag(item, "DungeonLootHighlightTarget")
 local existedBefore = item.Parent ~= nil
-local coreRunActive = type(CoreFarm) == "table" and (CoreFarm.openAll == true or CoreFarm._ownedRun == true)
 local root = S.getRoot()
 local pos = S.getItemPosition(item)
 if root and pos then
@@ -11556,7 +11555,7 @@ ok = true
 end
 task.wait(0.12)
 if Services.CarryInventoryService and item.Parent and ((itemsFolder and item:IsDescendantOf(itemsFolder)) or dungeonTagged) then
-stored = S.storeWorldItem(item, category ~= "Armor" and not coreRunActive)
+stored = S.storeWorldItem(item, category ~= "Armor")
 if stored then
 ok = true
 task.wait(0.25)
