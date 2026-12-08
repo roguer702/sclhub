@@ -1,3 +1,8 @@
+--[[
+    Scarlett's Dev — Drill to Earth's Core (place 74507545904779)
+    v1.9 — TERRA farm/loot/esp/combat/drill on Scarlett's Dev Obsidian UI.
+    Shop watch and the old depth overlay are not included.
+]]
 if typeof(getgenv) == "function" then
 getgenv().KLZE_UI_NO_PREVIEW = true
 pcall(function()
@@ -27,7 +32,7 @@ placeId = 74507545904779,
 game = "Drill to Earth's Core",
 discord = "https://discord.gg/wQRybxxHdX",
 site = "https://klze-hub.pages.dev",
-version = "1.1.47",
+version = "1.1.48",
 obsidian = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/",
 }
 local Players = game:GetService("Players")
@@ -6524,12 +6529,18 @@ or CollectionService:HasTag(top, "ShopItem") then
 S._lastStore.why = "excluded item"
 return false
 end
+-- Destroyed or no longer anywhere under Workspace (e.g. moved into Backpack)
+-- means it was actually collected. Checking against itemsFolder specifically
+-- was always false for dungeon-tagged items (they're never parented there),
+-- which made this a tautology: it reported "picked up" immediately even when
+-- Pickup silently failed and the item was still sitting right there.
 local function gone()
-return (not top.Parent) or not top:IsDescendantOf(itemsFolder)
+return (not top.Parent) or not top:IsDescendantOf(Workspace)
 end
 local root = S.getRoot()
 local pos = S.getItemPosition(top)
 local origin
+local pausedHover = false
 if root and typeof(pos) == "Vector3" then
 local dist = (root.Position - pos).Magnitude
 S._lastStore.dist = math.floor(dist)
@@ -6540,6 +6551,14 @@ return false
 end
 origin = root.CFrame
 Autofarm._storeMoving = true
+-- The autofarm hover loop re-centers the character on the hold position
+-- every single Heartbeat frame when enabled; without pausing it here, it
+-- snapped the character straight back before the server could register
+-- the new position for the Pickup call to validate against.
+if Autofarm.enabled and not Autofarm.moving then
+pausedHover = true
+Autofarm.moving = true
+end
 root.AssemblyLinearVelocity = Vector3.zero
 root.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
 task.wait(0.15)
@@ -6553,6 +6572,9 @@ r.AssemblyLinearVelocity = Vector3.zero
 r.CFrame = origin
 end
 Autofarm._storeMoving = false
+if pausedHover then
+Autofarm.moving = false
+end
 end
 S._lastStore.ok = result
 S._lastStore.why = why
@@ -6633,7 +6655,7 @@ Money.trackedBagSize = after
 S.markAutofarmDrillDropPending(item)
 return true
 end
-if itemsFolder and (not item.Parent or not item:IsDescendantOf(itemsFolder)) then
+if not item.Parent or not item:IsDescendantOf(Workspace) then
 Money.trackedBagSize = S.getBagFillCount()
 S.markAutofarmDrillDropPending(item)
 return true
